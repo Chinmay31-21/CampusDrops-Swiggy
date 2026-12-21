@@ -6,6 +6,8 @@ import {
   type CreateDemoSessionRequest,
   type DemoActorAlias,
   type Drop,
+  type CloseUnclaimedRequest,
+  type CloseUnclaimedResult,
   type FinancialFacts,
   type Id,
   type Instant,
@@ -14,12 +16,20 @@ import {
   type KitchenRecord,
   type MenuMeal,
   type Order,
+  type PickupCredential,
+  type PickupRedemption,
   type Paise,
   type Quote,
   type QuoteRequest,
+  type RedeemPickupRequest,
+  type RestaurantDropTransitionRequest,
+  type RestaurantDropTransitionResult,
   type Role,
   type Session,
   type StaffDrop,
+  type TripMutationRequest,
+  type TripMutationResult,
+  type ArriveTripRequest,
 } from "@/contracts/v1";
 import { coreTransactionBrand } from "./transaction-brand";
 export { coreTransactionBrand } from "./transaction-brand";
@@ -48,6 +58,7 @@ export interface IssuedDemoSession {
 export interface SessionAuthority {
   requireSession(request: Request): Promise<AuthorizedSession>;
   createDemoSession(input: CreateDemoSessionRequest): Promise<IssuedDemoSession>;
+  revokeSession(session: AuthorizedSession): Promise<void>;
   publicSession(session: AuthorizedSession): Session;
   requireRole(session: AuthorizedSession, role: Role): void;
   requireCampus(session: AuthorizedSession, campusId: Id): void;
@@ -139,6 +150,12 @@ export interface CorePort<Tx extends CoreTransaction> extends PublishApprovedDro
   advanceDemoClock(actor: AuthorizedSession, request: AdvanceDemoClockRequest): Promise<DemoClockResult>;
   listKitchen(actor: AuthorizedSession): Promise<KitchenRecord[]>;
   getStaffDrop(actor: AuthorizedSession, dropId: Id): Promise<StaffDrop>;
+  transitionRestaurantDrop(actor: AuthorizedSession, dropId: Id, request: RestaurantDropTransitionRequest, requestKey: string): Promise<RestaurantDropTransitionResult>;
+  dispatchTrip(actor: AuthorizedSession, tripId: Id, request: TripMutationRequest, requestKey: string): Promise<TripMutationResult>;
+  arriveTrip(actor: AuthorizedSession, tripId: Id, request: ArriveTripRequest, requestKey: string): Promise<TripMutationResult>;
+  issuePickupCredential(actor: AuthorizedSession, orderId: Id, requestKey: string): Promise<PickupCredential>;
+  redeemPickup(actor: AuthorizedSession, request: RedeemPickupRequest, requestKey: string): Promise<PickupRedemption>;
+  closeUnclaimed(actor: AuthorizedSession, dropId: Id, request: CloseUnclaimedRequest, requestKey: string): Promise<CloseUnclaimedResult>;
   readFinancialFacts(tx: Tx, actor: AuthorizedSession, dropId: Id): Promise<FinancialFacts>;
   readActivity(
     tx: Tx,

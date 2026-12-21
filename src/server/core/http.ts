@@ -1,6 +1,17 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import type { AdvanceDemoClockRequest, ApiFailure, CancelOrderRequest, JoinRequest, QuoteRequest } from "@/contracts/v1";
+import type {
+  AdvanceDemoClockRequest,
+  ApiFailure,
+  ArriveTripRequest,
+  CancelOrderRequest,
+  CloseUnclaimedRequest,
+  JoinRequest,
+  QuoteRequest,
+  RedeemPickupRequest,
+  RestaurantDropTransitionRequest,
+  TripMutationRequest,
+} from "@/contracts/v1";
 import { CoreError, asCoreError } from "./errors";
 import { assertSameOrigin } from "./session";
 
@@ -113,6 +124,41 @@ export function parseAdvanceClock(body: Record<string, unknown>): AdvanceDemoClo
     throw new CoreError("INVALID_REQUEST", "targetAt and expectedVersion are required.");
   }
   return { targetAt: body.targetAt, expectedVersion: Number(body.expectedVersion) };
+}
+
+export function parseRestaurantTransition(body: Record<string, unknown>): RestaurantDropTransitionRequest {
+  if ((body.action !== "START_PREPARING" && body.action !== "MARK_READY") || !Number.isSafeInteger(body.expectedVersion)) {
+    throw new CoreError("INVALID_REQUEST", "action and expectedVersion are required.");
+  }
+  return { action: body.action, expectedVersion: Number(body.expectedVersion) };
+}
+
+export function parseTripMutation(body: Record<string, unknown>): TripMutationRequest {
+  if (!Number.isSafeInteger(body.expectedDropVersion)) {
+    throw new CoreError("INVALID_REQUEST", "expectedDropVersion must be an integer.");
+  }
+  return { expectedDropVersion: Number(body.expectedDropVersion) };
+}
+
+export function parseTripArrival(body: Record<string, unknown>): ArriveTripRequest {
+  if (!Number.isSafeInteger(body.expectedDropVersion) || !Number.isSafeInteger(body.actualCostPaise)) {
+    throw new CoreError("INVALID_REQUEST", "expectedDropVersion and actualCostPaise must be integers.");
+  }
+  return { expectedDropVersion: Number(body.expectedDropVersion), actualCostPaise: Number(body.actualCostPaise) };
+}
+
+export function parseRedeemPickup(body: Record<string, unknown>): RedeemPickupRequest {
+  if (typeof body.credential !== "string" || body.credential.length < 1 || body.credential.length > 128) {
+    throw new CoreError("INVALID_REQUEST", "credential is required.");
+  }
+  return { credential: body.credential };
+}
+
+export function parseCloseUnclaimed(body: Record<string, unknown>): CloseUnclaimedRequest {
+  if (!Number.isSafeInteger(body.expectedVersion)) {
+    throw new CoreError("INVALID_REQUEST", "expectedVersion must be an integer.");
+  }
+  return { expectedVersion: Number(body.expectedVersion) };
 }
 
 export function requirePathId(id: string): string {

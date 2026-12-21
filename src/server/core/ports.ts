@@ -1,6 +1,8 @@
 import "server-only";
 import {
   DEMO_ACTOR_ALIASES,
+  type AdvanceDemoClockRequest,
+  type CancelOrderRequest,
   type CreateDemoSessionRequest,
   type DemoActorAlias,
   type Drop,
@@ -19,6 +21,8 @@ import {
   type Session,
   type StaffDrop,
 } from "@/contracts/v1";
+import { coreTransactionBrand } from "./transaction-brand";
+export { coreTransactionBrand } from "./transaction-brand";
 
 /** Server-resolved identity. Never construct this from request JSON or route params. */
 export interface AuthorizedSession {
@@ -51,10 +55,15 @@ export interface SessionAuthority {
 }
 
 /** Adapter-specific handle; M2 and M3 receive it only inside DatabasePort callbacks. */
-export const coreTransactionBrand: unique symbol = Symbol("campus-drops-core-transaction");
 export interface CoreTransaction {
   readonly [coreTransactionBrand]: true;
+  get<T extends Record<string, unknown>>(sql: string, ...params: SqlValue[]): T | undefined;
+  all<T extends Record<string, unknown>>(sql: string, ...params: SqlValue[]): T[];
+  run(sql: string, ...params: SqlValue[]): { changes: number; lastInsertRowid: number | bigint };
+  exec(sql: string): void;
 }
+
+export type SqlValue = string | number | bigint | Uint8Array | null;
 
 /** One transaction runner is shared by core and ops; callbacks must not outlive the transaction. */
 export interface DatabasePort<Tx extends CoreTransaction> {
@@ -65,6 +74,12 @@ export interface DatabasePort<Tx extends CoreTransaction> {
 export interface BudgetResult {
   budgetPaise: Paise;
   preferenceVersion: number;
+}
+
+export interface DemoClockResult {
+  serviceTime: Instant;
+  version: number;
+  closedDropIds: Id[];
 }
 
 export interface PublishedItemTerms {
@@ -120,6 +135,8 @@ export interface CorePort<Tx extends CoreTransaction> extends PublishApprovedDro
   joinDrop(actor: AuthorizedSession, dropId: Id, request: JoinRequest, requestKey: string): Promise<Joined>;
   listOrders(actor: AuthorizedSession): Promise<Order[]>;
   getOrder(actor: AuthorizedSession, orderId: Id): Promise<Order>;
+  cancelOrder(actor: AuthorizedSession, orderId: Id, request: CancelOrderRequest, requestKey: string): Promise<Order>;
+  advanceDemoClock(actor: AuthorizedSession, request: AdvanceDemoClockRequest): Promise<DemoClockResult>;
   listKitchen(actor: AuthorizedSession): Promise<KitchenRecord[]>;
   getStaffDrop(actor: AuthorizedSession, dropId: Id): Promise<StaffDrop>;
   readFinancialFacts(tx: Tx, actor: AuthorizedSession, dropId: Id): Promise<FinancialFacts>;

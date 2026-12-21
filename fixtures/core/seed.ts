@@ -151,26 +151,28 @@ const seededStudents = Array.from({ length: 10 }, (_, index): SeedActor => {
   };
 });
 
+const seededActors: SeedActor[] = [
+  ...seededStudents,
+  {
+    alias: "RESTAURANT_01",
+    userId: demoId("RESTAURANT_01"),
+    role: "RESTAURANT",
+    campusId: demoId("CAMPUS_001"),
+    branchId: demoId("BRANCH_01"),
+    verified: true,
+  },
+  {
+    alias: "ADMIN_01",
+    userId: demoId("ADMIN_01"),
+    role: "ADMIN",
+    campusId: demoId("CAMPUS_001"),
+    verified: true,
+  },
+];
+
 export const CORE_SEED = {
   serviceClock: DEMO_SERVICE_CLOCK,
-  actors: [
-    ...seededStudents,
-    {
-      alias: "RESTAURANT_01",
-      userId: demoId("RESTAURANT_01"),
-      role: "RESTAURANT" as const,
-      campusId: demoId("CAMPUS_001"),
-      branchId: demoId("BRANCH_01"),
-      verified: true,
-    },
-    {
-      alias: "ADMIN_01",
-      userId: demoId("ADMIN_01"),
-      role: "ADMIN" as const,
-      campusId: demoId("CAMPUS_001"),
-      verified: true,
-    },
-  ],
+  actors: seededActors,
   drop: {
     id: demoId("DROP_001"),
     branchId: demoId("BRANCH_01"),

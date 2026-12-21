@@ -20,7 +20,9 @@ export const CORE_ROUTE_PATHS = {
   join: (id: Id) => `${CORE_API_V1}/drops/${encodeURIComponent(id)}/join`,
   orders: `${CORE_API_V1}/orders`,
   order: (id: Id) => `${CORE_API_V1}/orders/${encodeURIComponent(id)}`,
+  cancelOrder: (id: Id) => `${CORE_API_V1}/orders/${encodeURIComponent(id)}/cancel`,
   kitchen: `${CORE_API_V1}/kitchen`,
+  advanceDemoClock: `${CORE_API_V1}/demo/advance`,
 } as const;
 
 export type ApiSuccess<T> = {
@@ -164,6 +166,16 @@ export interface JoinRequest {
   itemId: Id;
   acceptedTermsVersion: string;
   rescueOfferId?: Id;
+}
+
+export interface CancelOrderRequest {
+  expectedVersion: number;
+  reason: string;
+}
+
+export interface AdvanceDemoClockRequest {
+  targetAt: Instant;
+  expectedVersion: number;
 }
 
 export type PaymentState =

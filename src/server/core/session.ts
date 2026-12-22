@@ -220,6 +220,18 @@ export class SqliteSessionAuthority implements SessionAuthority {
     return { session: this.publicSession(session), expiresAt: session.expiresAt, cookieValue: token };
   }
 
+  async revokeSession(session: AuthorizedSession): Promise<void> {
+    await this.database.transaction(async tx => {
+      const now = Date.now();
+      tx.run(
+        "UPDATE user_sessions SET revoked_at_ms = ? WHERE token_hash = ? AND profile_id = ? AND revoked_at_ms IS NULL",
+        now,
+        session.sessionId,
+        session.userId,
+      );
+    });
+  }
+
   publicSession(session: AuthorizedSession): Session {
     if (session.role === "STUDENT") {
       return {

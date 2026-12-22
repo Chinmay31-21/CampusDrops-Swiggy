@@ -1,9 +1,12 @@
 import "server-only";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { DEMO_ID_MAP } from "../../../fixtures/core/seed";
 import {
   type AdvanceDemoClockRequest,
   type CancelOrderRequest,
+  type CloseUnclaimedRequest,
+  type CloseUnclaimedResult,
+  type DeliveryTrip,
   type Drop,
   type DropItem,
   type FinancialFacts,
@@ -14,11 +17,19 @@ import {
   type KitchenRecord,
   type MenuMeal,
   type Order,
+  type PickupCredential,
+  type PickupRedemption,
   type Paise,
   type Quote,
   type QuoteRequest,
+  type RedeemPickupRequest,
+  type RestaurantDropTransitionRequest,
+  type RestaurantDropTransitionResult,
   type Session,
   type StaffDrop,
+  type TripMutationRequest,
+  type TripMutationResult,
+  type ArriveTripRequest,
 } from "@/contracts/v1";
 import { CoreError } from "./errors";
 import type { AuthorizedSession, BudgetResult, CorePort, DemoClockResult, PublishedTerms } from "./ports";
@@ -76,6 +87,18 @@ type OrderRow = Row & {
 };
 type MealRecord = Row & { name: string; dietary: string; image: string; regular_total_paise: number };
 type ReplayRow = Row & { request_hash: string; response_json: string };
+type TripRow = Row & {
+  id: string;
+  drop_id: string;
+  trip_number: number;
+  capacity: number;
+  status: DeliveryTrip["status"];
+  estimated_cost_paise: number | null;
+  actual_cost_paise: number | null;
+  departed_at_ms: number | null;
+  arrived_at_ms: number | null;
+  assigned_count: number;
+};
 
 export interface CoreServiceOptions {
   failCapture?: (dropId: Id) => boolean;
@@ -222,6 +245,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
         const drop = this.requireVisibleDrop(tx, actor, request.dropId);
         if (serviceNow >= drop.cutoff_at_ms) throw new CoreError("CLOSED", "This drop has reached its cutoff.");
         if (!["OPEN", "CONFIRMED"].includes(drop.status)) throw new CoreError("CLOSED", "This drop is no longer accepting reservations.");
+        const dropQuoteExpiresAtMs = Math.min(expiresAtMs, drop.cutoff_at_ms);
         const item = tx.get<ItemRow>("SELECT * FROM drop_items WHERE drop_id = ? AND id = ?", request.dropId, request.itemId);
         if (!item) throw new CoreError("NOT_FOUND", "Drop item not found.");
         let regularQuoteId: string | null = null;
@@ -265,7 +289,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           item.portion,
           drop.terms_version,
           comparable ? 1 : 0,
-          expiresAtMs,
+          dropQuoteExpiresAtMs,
           serviceNow,
         );
         if (rescueOfferId && regularQuoteId) {
@@ -282,14 +306,13 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
             serviceNow,
           );
         }
-        tx.run("UPDATE price_quotes SET rescue_offer_id = ? WHERE id = ?", rescueOfferId, quoteId);
         return {
           quoteId,
           kind: "DROP",
           mealId: item.meal_id,
           itemId: item.id,
           totalPaise: item.customer_paise,
-          expiresAt: new Date(expiresAtMs).toISOString(),
+          expiresAt: new Date(dropQuoteExpiresAtMs).toISOString(),
           termsVersion: drop.terms_version,
           comparable,
           savingPaise,
@@ -392,7 +415,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           nextStatus = "CONFIRMED";
           confirmedAt = serviceNow;
         } else if (drop.status === "CONFIRMED") {
-          this.captureOrder(tx, orderId, serviceNow);
+          this.captureOrder(tx, orderId, serviceNow, true);
         }
         if (activeCount >= drop.capacity) {
           if (nextStatus === "OPEN") {
@@ -416,7 +439,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           dropId,
           drop.version,
         );
-        if (nextStatus === "CONFIRMED" && drop.status === "OPEN") {
+        if (drop.status === "OPEN" && (nextStatus === "CONFIRMED" || nextStatus === "LOCKED")) {
           this.insertDropEvent(tx, dropId, actor.userId, "CONFIRMED", version, serviceNow);
         }
         if (nextStatus === "LOCKED") {
@@ -425,7 +448,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
         }
         const order = this.requireOrder(tx, orderId);
         const latestDrop = this.requireVisibleDrop(tx, actor, dropId);
-        return { order: this.publicOrder(order), drop: this.publicDrop(tx, latestDrop) };
+        return { order: this.publicOrder(tx, order), drop: this.publicDrop(tx, latestDrop) };
       });
     });
   }
@@ -436,7 +459,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
       return tx.all<OrderRow>(
         "SELECT * FROM orders WHERE profile_id = ? ORDER BY reserved_at_ms DESC, id",
         actor.userId,
-      ).map(row => this.publicOrder(row));
+      ).map(row => this.publicOrder(tx, row));
     });
   }
 
@@ -445,7 +468,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
       this.assertActorInTransaction(tx, actor, "STUDENT");
       const order = tx.get<OrderRow>("SELECT * FROM orders WHERE id = ? AND profile_id = ?", orderId, actor.userId);
       if (!order) throw new CoreError("NOT_FOUND", "Order not found.");
-      return this.publicOrder(order);
+      return this.publicOrder(tx, order);
     });
   }
 
@@ -488,7 +511,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           request.reason.slice(0, 160),
           serviceNow,
         );
-        return this.publicOrder(this.requireOrder(tx, orderId));
+        return this.publicOrder(tx, this.requireOrder(tx, orderId));
       });
     });
   }
@@ -516,6 +539,27 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           count: Number(item.count ?? 0),
           settlementPaise: Number(item.settlement_paise),
         }));
+        const stateCounts = tx.get<Row>(
+          `SELECT
+             sum(CASE WHEN status = 'CONFIRMED' THEN 1 ELSE 0 END) AS confirmed_count,
+             sum(CASE WHEN status = 'PREPARING' THEN 1 ELSE 0 END) AS preparing_count,
+             sum(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS ready_count,
+             sum(CASE WHEN status = 'IN_TRANSIT' THEN 1 ELSE 0 END) AS in_transit_count,
+             sum(CASE WHEN status = 'COLLECTED' THEN 1 ELSE 0 END) AS collected_count
+           FROM orders WHERE drop_id = ?`,
+          row.id,
+        )!;
+        const serviceNow = this.serviceClock(tx);
+        const pickupEligibleCount = tx.get<{ count: number }>(
+          `SELECT count(*) AS count FROM orders o JOIN drops d ON d.id = o.drop_id
+           JOIN trip_orders assn ON assn.order_id = o.id AND assn.unassigned_at_ms IS NULL
+           JOIN delivery_trips trip ON trip.id = assn.trip_id AND trip.status = 'ARRIVED'
+           WHERE o.drop_id = ? AND o.status = 'READY' AND o.payment_status = 'CAPTURED'
+             AND d.pickup_start_at_ms <= ? AND ? < d.pickup_end_at_ms`,
+          row.id,
+          serviceNow,
+          serviceNow,
+        )!.count;
         const collectedCount = tx.get<{ count: number }>(
           "SELECT count(*) AS count FROM orders WHERE drop_id = ? AND status = 'COLLECTED'",
           row.id,
@@ -523,8 +567,14 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
         return {
           drop,
           quantities,
+          confirmedCount: Number(stateCounts.confirmed_count ?? 0),
+          preparingCount: Number(stateCounts.preparing_count ?? 0),
+          readyCount: Number(stateCounts.ready_count ?? 0),
+          inTransitCount: Number(stateCounts.in_transit_count ?? 0),
+          pickupEligibleCount,
           estimatedSettlementPaise: quantities.reduce((sum, item) => sum + item.count * item.settlementPaise, 0),
           collectedCount,
+          trips: this.tripRows(tx, row.id).map(trip => this.publicTrip(trip)),
         };
       });
     });
@@ -539,19 +589,405 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
       const row = tx.get<DropRow>("SELECT * FROM drops WHERE id = ?", dropId);
       if (!row || !this.dropVisibleToActor(row, actor)) throw new CoreError("NOT_FOUND", "Drop not found.");
       if (actor.role === "ADMIN") this.assertActiveCampusGrant(tx, actor, row.campus_id);
-      const trips = tx.all<Row>(
-        `SELECT t.id AS trip_id, t.capacity, t.status,
-                sum(CASE WHEN to1.unassigned_at_ms IS NULL THEN 1 ELSE 0 END) AS assigned_count
-         FROM delivery_trips t LEFT JOIN trip_orders to1 ON to1.trip_id = t.id
-         WHERE t.drop_id = ? GROUP BY t.id ORDER BY t.trip_number`,
-        dropId,
-      ).map(trip => ({
-        tripId: String(trip.trip_id),
-        capacity: Number(trip.capacity),
-        status: trip.status as StaffDrop["trips"][number]["status"],
-        assignedCount: Number(trip.assigned_count ?? 0),
-      }));
+      const trips = this.tripRows(tx, dropId).map(trip => this.publicTrip(trip));
       return { ...this.publicDrop(tx, row), trips };
+    });
+  }
+
+  async transitionRestaurantDrop(
+    actor: AuthorizedSession,
+    dropId: Id,
+    request: RestaurantDropTransitionRequest,
+    requestKey: string,
+  ): Promise<RestaurantDropTransitionResult> {
+    return this.database.transaction(async tx => {
+      this.assertActorInTransaction(tx, actor, "RESTAURANT");
+      const drop = this.requireVisibleDrop(tx, actor, dropId);
+      this.sessions.requireBranch(actor, drop.branch_id);
+      const fingerprint = this.fingerprint({ dropId, ...request });
+      return this.withReplay(tx, actor, `restaurant-transition:${dropId}`, requestKey, fingerprint, async () => {
+        if (drop.version !== request.expectedVersion) throw new CoreError("STALE_VERSION", "Refresh this drop before changing preparation status.");
+        const serviceNow = this.serviceClock(tx);
+        const transition = request.action === "START_PREPARING"
+          ? { from: "CONFIRMED", dropFrom: "LOCKED", to: "PREPARING", dropTo: "PREPARING", event: "PREPARING" }
+          : { from: "PREPARING", dropFrom: "PREPARING", to: "READY", dropTo: "READY", event: "READY" };
+        if (drop.status !== transition.dropFrom) {
+          throw new CoreError("INVALID_TRANSITION", `${request.action} is not valid from ${drop.status}.`);
+        }
+        const orders = tx.all<{ id: string }>(
+          "SELECT id FROM orders WHERE drop_id = ? AND status = ? AND payment_status = 'CAPTURED' ORDER BY id",
+          dropId,
+          transition.from,
+        );
+        if (!orders.length) throw new CoreError("NOT_READY", "No captured orders are ready for this kitchen transition.");
+        for (const order of orders) {
+          tx.run(
+            "UPDATE orders SET status = ?, version = version + 1, updated_at_ms = ? WHERE id = ? AND status = ?",
+            transition.to,
+            serviceNow,
+            order.id,
+            transition.from,
+          );
+          tx.run(
+            `INSERT INTO order_events(id, order_id, actor_profile_id, previous_state, new_state, reason, occurred_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            randomUUID(),
+            order.id,
+            actor.userId,
+            transition.from,
+            transition.to,
+            `Restaurant ${request.action.toLowerCase().replaceAll("_", " ")}`,
+            serviceNow,
+          );
+        }
+        const nextVersion = drop.version + 1;
+        const update = tx.run(
+          "UPDATE drops SET status = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?",
+          transition.dropTo,
+          nextVersion,
+          serviceNow,
+          dropId,
+          drop.version,
+        );
+        if (update.changes !== 1) throw new CoreError("STALE_VERSION", "This drop changed during the kitchen update.");
+        this.insertDropEvent(tx, dropId, actor.userId, transition.event, nextVersion, serviceNow);
+        const latest = this.requireVisibleDrop(tx, actor, dropId);
+        return { drop: this.publicDrop(tx, latest), updatedOrderCount: orders.length };
+      });
+    });
+  }
+
+  async dispatchTrip(
+    actor: AuthorizedSession,
+    tripId: Id,
+    request: TripMutationRequest,
+    requestKey: string,
+  ): Promise<TripMutationResult> {
+    return this.database.transaction(async tx => {
+      this.assertActorInTransaction(tx, actor, "ADMIN");
+      const trip = tx.get<TripRow>(
+        `SELECT t.*, (SELECT count(*) FROM trip_orders assn WHERE assn.trip_id = t.id AND assn.unassigned_at_ms IS NULL) AS assigned_count
+         FROM delivery_trips t WHERE t.id = ?`,
+        tripId,
+      );
+      if (!trip) throw new CoreError("NOT_FOUND", "Delivery trip not found.");
+      const drop = this.requireVisibleDrop(tx, actor, trip.drop_id);
+      this.assertActiveCampusGrant(tx, actor, drop.campus_id);
+      const fingerprint = this.fingerprint({ tripId, ...request });
+      return this.withReplay(tx, actor, `trip-dispatch:${tripId}`, requestKey, fingerprint, async () => {
+        if (drop.version !== request.expectedDropVersion) throw new CoreError("STALE_VERSION", "Refresh this drop before dispatching the trip.");
+        if (!(["PLANNED", "LOADED"] as const).includes(trip.status as "PLANNED" | "LOADED")) {
+          throw new CoreError("INVALID_TRANSITION", `Trip dispatch is not valid from ${trip.status}.`);
+        }
+        if (drop.status !== "READY" && drop.status !== "HANDED_OVER") {
+          throw new CoreError("NOT_READY", "The drop must be READY or already handing over another trip before dispatch.");
+        }
+        const assigned = tx.all<{ id: string; status: Order["orderStatus"]; payment_status: string }>(
+          `SELECT o.id, o.status, o.payment_status FROM trip_orders assn
+           JOIN orders o ON o.id = assn.order_id
+           WHERE assn.trip_id = ? AND assn.unassigned_at_ms IS NULL ORDER BY o.id`,
+          tripId,
+        );
+        if (assigned.length > trip.capacity) throw new CoreError("TRIP_CAPACITY", "Assigned orders exceed this trip's meal capacity.");
+        if (!assigned.length) throw new CoreError("INVALID_TRANSITION", "An empty trip cannot be dispatched.");
+        if (assigned.some(order => order.status !== "READY" || order.payment_status !== "CAPTURED")) {
+          throw new CoreError("NOT_READY", "Every assigned order must be captured and READY before dispatch.");
+        }
+        const serviceNow = this.serviceClock(tx);
+        tx.run("UPDATE delivery_trips SET status = 'DEPARTED', departed_at_ms = ? WHERE id = ?", serviceNow, tripId);
+        for (const order of assigned) {
+          tx.run("UPDATE orders SET status = 'IN_TRANSIT', version = version + 1, updated_at_ms = ? WHERE id = ?", serviceNow, order.id);
+          tx.run(
+            `INSERT INTO order_events(id, order_id, actor_profile_id, previous_state, new_state, reason, occurred_at_ms)
+             VALUES (?, ?, ?, 'READY', 'IN_TRANSIT', 'Simulated trip dispatched', ?)`,
+            randomUUID(), order.id, actor.userId, serviceNow,
+          );
+        }
+        const nextVersion = drop.version + 1;
+        tx.run("UPDATE drops SET status = 'HANDED_OVER', version = ?, updated_at_ms = ? WHERE id = ? AND version = ?", nextVersion, serviceNow, drop.id, drop.version);
+        this.insertDropEvent(tx, drop.id, actor.userId, "HANDED_OVER", nextVersion, serviceNow);
+        const latestDrop = this.requireVisibleDrop(tx, actor, drop.id);
+        const latestTrip = this.tripRows(tx, drop.id).find(item => item.id === tripId)!;
+        return {
+          drop: this.publicDrop(tx, latestDrop),
+          trip: this.publicTrip(latestTrip),
+          updatedOrderCount: assigned.length,
+          pickupEligibleCount: 0,
+        };
+      });
+    });
+  }
+
+  async arriveTrip(
+    actor: AuthorizedSession,
+    tripId: Id,
+    request: ArriveTripRequest,
+    requestKey: string,
+  ): Promise<TripMutationResult> {
+    return this.database.transaction(async tx => {
+      this.assertActorInTransaction(tx, actor, "ADMIN");
+      const trip = tx.get<TripRow>(
+        `SELECT t.*, (SELECT count(*) FROM trip_orders assn WHERE assn.trip_id = t.id AND assn.unassigned_at_ms IS NULL) AS assigned_count
+         FROM delivery_trips t WHERE t.id = ?`,
+        tripId,
+      );
+      if (!trip) throw new CoreError("NOT_FOUND", "Delivery trip not found.");
+      const drop = this.requireVisibleDrop(tx, actor, trip.drop_id);
+      this.assertActiveCampusGrant(tx, actor, drop.campus_id);
+      const fingerprint = this.fingerprint({ tripId, ...request });
+      return this.withReplay(tx, actor, `trip-arrive:${tripId}`, requestKey, fingerprint, async () => {
+        if (drop.version !== request.expectedDropVersion) throw new CoreError("STALE_VERSION", "Refresh this drop before recording arrival.");
+        if (trip.status !== "DEPARTED") throw new CoreError("INVALID_TRANSITION", `Trip arrival is not valid from ${trip.status}.`);
+        if (request.actualCostPaise !== null && (!Number.isSafeInteger(request.actualCostPaise) || request.actualCostPaise < 0 || request.actualCostPaise > 100_000_000)) {
+          throw new CoreError("INVALID_REQUEST", "actualCostPaise must be null or an integer between 0 and 100000000.");
+        }
+        const assigned = tx.all<{ id: string; status: Order["orderStatus"] }>(
+          `SELECT o.id, o.status FROM trip_orders assn JOIN orders o ON o.id = assn.order_id
+           WHERE assn.trip_id = ? AND assn.unassigned_at_ms IS NULL ORDER BY o.id`,
+          tripId,
+        );
+        if (!assigned.length || assigned.some(order => order.status !== "IN_TRANSIT")) {
+          throw new CoreError("NOT_READY", "Every assigned order must be in transit before arrival.");
+        }
+        const serviceNow = this.serviceClock(tx);
+        tx.run(
+          "UPDATE delivery_trips SET status = 'ARRIVED', actual_cost_paise = ?, arrived_at_ms = ? WHERE id = ? AND status = 'DEPARTED'",
+          request.actualCostPaise,
+          serviceNow,
+          tripId,
+        );
+        for (const order of assigned) {
+          tx.run("UPDATE orders SET status = 'READY', version = version + 1, updated_at_ms = ? WHERE id = ?", serviceNow, order.id);
+          tx.run(
+            `INSERT INTO order_events(id, order_id, actor_profile_id, previous_state, new_state, reason, occurred_at_ms)
+             VALUES (?, ?, ?, 'IN_TRANSIT', 'READY', 'Simulated trip arrived', ?)`,
+            randomUUID(), order.id, actor.userId, serviceNow,
+          );
+        }
+        const nextVersion = drop.version + 1;
+        tx.run("UPDATE drops SET version = ?, updated_at_ms = ? WHERE id = ? AND version = ?", nextVersion, serviceNow, drop.id, drop.version);
+        this.insertDropEvent(tx, drop.id, actor.userId, "TRIP_ARRIVED", nextVersion, serviceNow);
+        const latestDrop = this.requireVisibleDrop(tx, actor, drop.id);
+        const latestTrip = this.tripRows(tx, drop.id).find(item => item.id === tripId)!;
+        return {
+          drop: this.publicDrop(tx, latestDrop),
+          trip: this.publicTrip(latestTrip),
+          updatedOrderCount: assigned.length,
+          pickupEligibleCount: this.pickupEligibleCount(tx, drop.id, serviceNow),
+        };
+      });
+    });
+  }
+
+  async issuePickupCredential(actor: AuthorizedSession, orderId: Id, requestKey: string): Promise<PickupCredential> {
+    return this.database.transaction(async tx => {
+      this.assertActorInTransaction(tx, actor, "STUDENT");
+      const row = tx.get<Row & {
+        drop_id: string;
+        campus_id: string;
+        status: Order["orderStatus"];
+        payment_status: Order["paymentStatus"];
+        pickup_start_at_ms: number;
+        pickup_end_at_ms: number;
+        trip_id: string;
+      }>(
+        `SELECT o.drop_id, o.status, o.payment_status, d.campus_id, d.pickup_start_at_ms, d.pickup_end_at_ms,
+                assn.trip_id, trip.status AS trip_status
+         FROM orders o JOIN drops d ON d.id = o.drop_id
+         JOIN trip_orders assn ON assn.order_id = o.id AND assn.unassigned_at_ms IS NULL
+         JOIN delivery_trips trip ON trip.id = assn.trip_id
+         WHERE o.id = ? AND o.profile_id = ?`,
+        orderId,
+        actor.userId,
+      );
+      if (!row) throw new CoreError("NOT_FOUND", "Order not found.");
+      this.sessions.requireCampus(actor, row.campus_id);
+      if (row.payment_status !== "CAPTURED" || row.status !== "READY" || row.trip_status !== "ARRIVED") {
+        throw new CoreError("NOT_READY", "Pickup credential is available after the assigned trip arrives and the order is READY.");
+      }
+      const serviceNow = this.serviceClock(tx);
+      if (serviceNow < row.pickup_start_at_ms) throw new CoreError("NOT_READY", "Pickup is not open yet.");
+      if (serviceNow >= row.pickup_end_at_ms) throw new CoreError("CREDENTIAL_EXPIRED", "The pickup window has ended.");
+      const fingerprint = this.fingerprint({ orderId });
+      const operation = `pickup-credential:${orderId}`;
+      const existingReplay = tx.get<ReplayRow>(
+        "SELECT request_hash, response_json FROM idempotency_keys WHERE profile_id = ? AND operation = ? AND request_key = ?",
+        actor.userId,
+        operation,
+        requestKey,
+      );
+      if (existingReplay) {
+        if (existingReplay.request_hash !== fingerprint) throw new CoreError("KEY_REUSED", "Idempotency key was already used for a different order.");
+        const safeResult = JSON.parse(existingReplay.response_json) as { claimId: string; orderId: string; tripId: string; expiresAt: string };
+        return { orderId: safeResult.orderId, tripId: safeResult.tripId, expiresAt: safeResult.expiresAt, credential: this.signPickupCredential(safeResult.claimId) };
+      }
+      let claim = tx.get<{ id: string; expires_at_ms: number }>(
+        "SELECT id, expires_at_ms FROM pickup_claims WHERE order_id = ? AND revoked_at_ms IS NULL AND redeemed_at_ms IS NULL",
+        orderId,
+      );
+      if (!claim) {
+        const claimId = randomUUID();
+        const credential = this.signPickupCredential(claimId);
+        const tokenHash = createHash("sha256").update(credential, "utf8").digest("hex");
+        tx.run(
+          "INSERT INTO pickup_claims(id, order_id, token_hash, expires_at_ms) VALUES (?, ?, ?, ?)",
+          claimId,
+          orderId,
+          tokenHash,
+          row.pickup_end_at_ms,
+        );
+        claim = { id: claimId, expires_at_ms: row.pickup_end_at_ms };
+      }
+      const safeResult = {
+        claimId: claim.id,
+        orderId,
+        tripId: row.trip_id,
+        expiresAt: new Date(claim.expires_at_ms).toISOString(),
+      };
+      tx.run(
+        `INSERT INTO idempotency_keys(profile_id, operation, request_key, request_hash, response_json, status_code, resource_id, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, 200, ?, ?)`,
+        actor.userId,
+        operation,
+        requestKey,
+        fingerprint,
+        JSON.stringify(safeResult),
+        claim.id,
+        Date.now(),
+      );
+      return { orderId, tripId: row.trip_id, expiresAt: safeResult.expiresAt, credential: this.signPickupCredential(claim.id) };
+    });
+  }
+
+  async redeemPickup(actor: AuthorizedSession, request: RedeemPickupRequest, requestKey: string): Promise<PickupRedemption> {
+    return this.database.transaction(async tx => {
+      this.assertActorInTransaction(tx, actor, "ADMIN");
+      const claimId = this.verifyPickupCredential(request.credential);
+      const fingerprint = this.fingerprint({ credential: request.credential });
+      return this.withReplay(tx, actor, "pickup-redeem", requestKey, fingerprint, async () => {
+        const row = tx.get<Row & {
+          token_hash: string;
+          expires_at_ms: number;
+          redeemed_at_ms: number | null;
+          revoked_at_ms: number | null;
+          order_id: string;
+          order_status: Order["orderStatus"];
+          payment_status: Order["paymentStatus"];
+          drop_id: string;
+          campus_id: string;
+          trip_id: string;
+          trip_status: DeliveryTrip["status"];
+          pickup_start_at_ms: number;
+          pickup_end_at_ms: number;
+        }>(
+          `SELECT claim.token_hash, claim.expires_at_ms, claim.redeemed_at_ms, claim.revoked_at_ms,
+                  o.id AS order_id, o.status AS order_status, o.payment_status,
+                  d.id AS drop_id, d.campus_id, d.pickup_start_at_ms, d.pickup_end_at_ms,
+                  assn.trip_id, trip.status AS trip_status
+           FROM pickup_claims claim JOIN orders o ON o.id = claim.order_id
+           JOIN drops d ON d.id = o.drop_id
+           JOIN trip_orders assn ON assn.order_id = o.id AND assn.unassigned_at_ms IS NULL
+           JOIN delivery_trips trip ON trip.id = assn.trip_id
+           WHERE claim.id = ?`,
+          claimId,
+        );
+        if (!row || row.revoked_at_ms !== null || row.token_hash !== createHash("sha256").update(request.credential, "utf8").digest("hex")) {
+          throw new CoreError("INVALID_CREDENTIAL", "Pickup credential is invalid.");
+        }
+        const drop = this.requireVisibleDrop(tx, actor, row.drop_id);
+        this.assertActiveCampusGrant(tx, actor, drop.campus_id);
+        if (row.redeemed_at_ms !== null) throw new CoreError("CREDENTIAL_USED", "Pickup credential has already been redeemed.");
+        const serviceNow = this.serviceClock(tx);
+        if (serviceNow >= row.expires_at_ms || serviceNow >= row.pickup_end_at_ms) {
+          throw new CoreError("CREDENTIAL_EXPIRED", "Pickup credential has expired.");
+        }
+        if (serviceNow < row.pickup_start_at_ms) throw new CoreError("NOT_READY", "The pickup window is not open yet.");
+        if (row.trip_status !== "ARRIVED" || row.order_status !== "READY" || row.payment_status !== "CAPTURED") {
+          throw new CoreError("NOT_READY", "The captured order has not arrived and become pickup-ready.");
+        }
+        const redeemed = tx.run(
+          "UPDATE pickup_claims SET redeemed_at_ms = ?, redeemed_by_profile_id = ? WHERE id = ? AND redeemed_at_ms IS NULL AND revoked_at_ms IS NULL",
+          serviceNow,
+          actor.userId,
+          claimId,
+        );
+        if (redeemed.changes !== 1) throw new CoreError("CREDENTIAL_USED", "Pickup credential has already been redeemed.");
+        tx.run(
+          "UPDATE orders SET status = 'COLLECTED', collected_at_ms = ?, version = version + 1, updated_at_ms = ? WHERE id = ? AND status = 'READY'",
+          serviceNow,
+          serviceNow,
+          row.order_id,
+        );
+        tx.run(
+          `INSERT INTO order_events(id, order_id, actor_profile_id, previous_state, new_state, reason, occurred_at_ms)
+           VALUES (?, ?, ?, 'READY', 'COLLECTED', 'Pickup credential redeemed', ?)`,
+          randomUUID(),
+          row.order_id,
+          actor.userId,
+          serviceNow,
+        );
+        const uncollected = tx.get<{ count: number }>(
+          `SELECT count(*) AS count FROM orders WHERE drop_id = ? AND status IN ('RESERVED','CONFIRMED','PREPARING','IN_TRANSIT','READY','UNCLAIMED')`,
+          row.drop_id,
+        )!.count;
+        const nextStatus = uncollected === 0 ? "COMPLETE" : "HANDED_OVER";
+        const latestDropVersion = drop.version + 1;
+        tx.run("UPDATE drops SET status = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?", nextStatus, latestDropVersion, serviceNow, drop.id, drop.version);
+        this.insertDropEvent(tx, drop.id, actor.userId, "PICKUP_REDEEMED", latestDropVersion, serviceNow);
+        if (nextStatus === "COMPLETE") this.insertDropEvent(tx, drop.id, actor.userId, "COMPLETE", latestDropVersion, serviceNow);
+        const latestOrder = this.requireOrder(tx, row.order_id);
+        const latestDrop = this.requireVisibleDrop(tx, actor, drop.id);
+        return {
+          order: this.publicOrder(tx, latestOrder),
+          drop: this.publicDrop(tx, latestDrop),
+          tripId: row.trip_id,
+          redeemedAt: new Date(serviceNow).toISOString(),
+        };
+      });
+    });
+  }
+
+  async closeUnclaimed(
+    actor: AuthorizedSession,
+    dropId: Id,
+    request: CloseUnclaimedRequest,
+    requestKey: string,
+  ): Promise<CloseUnclaimedResult> {
+    return this.database.transaction(async tx => {
+      this.assertActorInTransaction(tx, actor, "ADMIN");
+      const drop = this.requireVisibleDrop(tx, actor, dropId);
+      this.assertActiveCampusGrant(tx, actor, drop.campus_id);
+      const fingerprint = this.fingerprint({ dropId, ...request });
+      return this.withReplay(tx, actor, `close-unclaimed:${dropId}`, requestKey, fingerprint, async () => {
+        if (drop.version !== request.expectedVersion) throw new CoreError("STALE_VERSION", "Refresh this drop before closing unclaimed meals.");
+        if (drop.status !== "HANDED_OVER") throw new CoreError("INVALID_TRANSITION", `Unclaimed closure is not valid from ${drop.status}.`);
+        const serviceNow = this.serviceClock(tx);
+        if (serviceNow < drop.pickup_end_at_ms) throw new CoreError("CLOSED", "Unclaimed meals can be closed after the pickup window ends.");
+        const pendingTrips = tx.get<{ count: number }>(
+          "SELECT count(*) AS count FROM delivery_trips WHERE drop_id = ? AND status NOT IN ('ARRIVED','CLOSED')",
+          dropId,
+        )!.count;
+        if (pendingTrips > 0) throw new CoreError("NOT_READY", "Every trip must arrive or close before unclaimed meals can be recorded.");
+        const unclaimed = tx.all<{ id: string; status: Order["orderStatus"] }>(
+          "SELECT id, status FROM orders WHERE drop_id = ? AND status IN ('READY','IN_TRANSIT') ORDER BY id",
+          dropId,
+        );
+        for (const order of unclaimed) {
+          tx.run("UPDATE orders SET status = 'UNCLAIMED', version = version + 1, updated_at_ms = ? WHERE id = ?", serviceNow, order.id);
+          tx.run("UPDATE pickup_claims SET revoked_at_ms = ? WHERE order_id = ? AND redeemed_at_ms IS NULL AND revoked_at_ms IS NULL", serviceNow, order.id);
+          tx.run(
+            `INSERT INTO order_events(id, order_id, actor_profile_id, previous_state, new_state, reason, occurred_at_ms)
+             VALUES (?, ?, ?, ?, 'UNCLAIMED', 'Pickup window ended', ?)`,
+            randomUUID(), order.id, actor.userId, order.status, serviceNow,
+          );
+        }
+        const nextStatus = unclaimed.length ? "CLOSED_WITH_UNCLAIMED" : "COMPLETE";
+        const nextVersion = drop.version + 1;
+        tx.run("UPDATE drops SET status = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?", nextStatus, nextVersion, serviceNow, dropId, drop.version);
+        this.insertDropEvent(tx, dropId, actor.userId, nextStatus, nextVersion, serviceNow);
+        const latest = this.requireVisibleDrop(tx, actor, dropId);
+        return { drop: this.publicDrop(tx, latest), unclaimedOrderIds: unclaimed.map(order => order.id) };
+      });
     });
   }
 
@@ -603,23 +1039,37 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
       actualPaise: trip.actual_cost_paise === null ? null : Number(trip.actual_cost_paise),
     }));
     const activeCount = this.activeCount(tx, dropId);
+    const capturedCount = Number(totals.captured_count ?? 0);
+    const grossPaise = Number(totals.gross_paise ?? 0);
+    const refundPaise = Number(totals.refund_paise ?? 0);
+    const settlementPaise = capturedCount === 0 ? null : Number(totals.settlement_paise ?? 0);
+    const taxPaise = capturedCount === 0 ? null : Number(totals.tax_paise ?? 0);
+    const supportPaise = capturedCount === 0 ? null : Number(totals.support_paise ?? 0);
+    const completeCosts = trips.length > 0 && trips.every(trip => trip.actualPaise !== null);
+    const hasAllComponents = completeCosts && settlementPaise !== null && taxPaise !== null && supportPaise !== null;
+    const actualTripCostTotal = hasAllComponents ? trips.reduce((sum, trip) => sum + (trip.actualPaise ?? 0), 0) : null;
+    const contributionPaise = hasAllComponents && actualTripCostTotal !== null
+      ? grossPaise - refundPaise - settlementPaise - taxPaise - supportPaise - actualTripCostTotal
+      : null;
     return {
       dropId,
       version: drop.version,
       source: "SIMULATED",
       activeCount,
       finalCount: drop.final_count,
-      capturedCount: Number(totals.captured_count ?? 0),
+      capturedCount,
       collectedCount: Number(totals.collected_count ?? 0),
       heldPaise: Number(totals.held_paise ?? 0),
       releasedPaise: Number(totals.released_paise ?? 0),
-      grossPaise: Number(totals.gross_paise ?? 0),
-      refundPaise: Number(totals.refund_paise ?? 0),
-      settlementPaise: Number(totals.captured_count ?? 0) === 0 ? null : Number(totals.settlement_paise ?? 0),
-      taxPaise: Number(totals.captured_count ?? 0) === 0 ? null : Number(totals.tax_paise ?? 0),
-      supportPaise: Number(totals.captured_count ?? 0) === 0 ? null : Number(totals.support_paise ?? 0),
+      grossPaise,
+      refundPaise,
+      settlementPaise,
+      taxPaise,
+      supportPaise,
       trips,
-      completeCosts: trips.length > 0 && trips.every(trip => trip.actualPaise !== null),
+      completeCosts,
+      provisional: !hasAllComponents,
+      contributionPaise,
     };
   }
 
@@ -907,7 +1357,9 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
     };
   }
 
-  private publicOrder(row: OrderRow): Order {
+  private publicOrder(tx: SqliteTransaction, row: OrderRow): Order {
+    const serviceNow = this.serviceClock(tx);
+    const pickupEligible = this.isPickupEligible(tx, row, serviceNow);
     return {
       id: row.id,
       dropId: row.drop_id,
@@ -917,10 +1369,90 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
       orderStatus: row.status,
       paymentStatus: row.payment_status,
       version: row.version,
-      pickupEligible: false,
+      pickupEligible,
       reservedAt: new Date(row.reserved_at_ms).toISOString(),
       confirmedAt: row.confirmed_at_ms === null ? null : new Date(row.confirmed_at_ms).toISOString(),
     };
+  }
+
+  private isPickupEligible(tx: SqliteTransaction, row: OrderRow, serviceNow: number): boolean {
+    if (row.status !== "READY" || row.payment_status !== "CAPTURED") return false;
+    return Boolean(tx.get<{ eligible: number }>(
+      `SELECT EXISTS(
+         SELECT 1 FROM drops d JOIN trip_orders assn ON assn.drop_id = d.id
+         JOIN delivery_trips trip ON trip.id = assn.trip_id
+         WHERE d.id = ? AND assn.order_id = ? AND assn.unassigned_at_ms IS NULL
+           AND trip.status = 'ARRIVED' AND d.pickup_start_at_ms <= ? AND ? < d.pickup_end_at_ms
+       ) AS eligible`,
+      row.drop_id,
+      row.id,
+      serviceNow,
+      serviceNow,
+    )?.eligible);
+  }
+
+  private pickupEligibleCount(tx: SqliteTransaction, dropId: Id, serviceNow: number): number {
+    return tx.get<{ count: number }>(
+      `SELECT count(*) AS count FROM orders o JOIN drops d ON d.id = o.drop_id
+       JOIN trip_orders assn ON assn.order_id = o.id AND assn.unassigned_at_ms IS NULL
+       JOIN delivery_trips trip ON trip.id = assn.trip_id AND trip.status = 'ARRIVED'
+       WHERE o.drop_id = ? AND o.status = 'READY' AND o.payment_status = 'CAPTURED'
+         AND d.pickup_start_at_ms <= ? AND ? < d.pickup_end_at_ms`,
+      dropId,
+      serviceNow,
+      serviceNow,
+    )!.count;
+  }
+
+  private tripRows(tx: SqliteTransaction, dropId: Id): TripRow[] {
+    return tx.all<TripRow>(
+      `SELECT t.*,
+              (SELECT count(*) FROM trip_orders assn WHERE assn.trip_id = t.id AND assn.unassigned_at_ms IS NULL) AS assigned_count
+       FROM delivery_trips t WHERE t.drop_id = ? ORDER BY t.trip_number`,
+      dropId,
+    );
+  }
+
+  private publicTrip(row: TripRow): DeliveryTrip {
+    return {
+      id: row.id,
+      dropId: row.drop_id,
+      tripNumber: row.trip_number,
+      capacity: row.capacity,
+      assignedCount: Number(row.assigned_count ?? 0),
+      status: row.status,
+      estimatedCostPaise: row.estimated_cost_paise === null ? null : Number(row.estimated_cost_paise),
+      actualCostPaise: row.actual_cost_paise === null ? null : Number(row.actual_cost_paise),
+      departedAt: row.departed_at_ms === null ? null : new Date(Number(row.departed_at_ms)).toISOString(),
+      arrivedAt: row.arrived_at_ms === null ? null : new Date(Number(row.arrived_at_ms)).toISOString(),
+    };
+  }
+
+  private pickupSecret(): Buffer {
+    const configured = process.env.CAMPUS_DROPS_PICKUP_SECRET;
+    if (!configured || Buffer.byteLength(configured, "utf8") < 32) {
+      throw new CoreError("UNAVAILABLE", "CAMPUS_DROPS_PICKUP_SECRET must be configured with at least 32 bytes to use pickup credentials.");
+    }
+    return Buffer.from(configured, "utf8");
+  }
+
+  private signPickupCredential(claimId: Id): string {
+    const signature = createHmac("sha256", this.pickupSecret()).update(claimId, "utf8").digest("base64url");
+    return `${claimId}.${signature}`;
+  }
+
+  private verifyPickupCredential(value: string): Id {
+    if (typeof value !== "string" || value.length > 128) throw new CoreError("INVALID_CREDENTIAL", "Pickup credential is invalid.");
+    const [claimId, signature, extra] = value.split(".");
+    if (!claimId || !signature || extra !== undefined || !/^[0-9a-f-]{36}$/i.test(claimId)) {
+      throw new CoreError("INVALID_CREDENTIAL", "Pickup credential is invalid.");
+    }
+    const expected = Buffer.from(createHmac("sha256", this.pickupSecret()).update(claimId, "utf8").digest("base64url"), "utf8");
+    const submitted = Buffer.from(signature, "utf8");
+    if (expected.length !== submitted.length || !timingSafeEqual(expected, submitted)) {
+      throw new CoreError("INVALID_CREDENTIAL", "Pickup credential is invalid.");
+    }
+    return claimId;
   }
 
   private requireOrder(tx: SqliteTransaction, orderId: Id): OrderRow {

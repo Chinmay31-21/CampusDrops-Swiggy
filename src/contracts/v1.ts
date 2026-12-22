@@ -11,6 +11,8 @@ export const CORE_API_V1 = `${API_V1}/core` as const;
 export const DEMO_SESSION_API_V1 = `${CORE_API_V1}/demo/session` as const;
 export const DEMO_SESSION_COOKIE_NAME = "campus_drops_demo_session" as const;
 export const CORE_ROUTE_PATHS = {
+  demoSession: DEMO_SESSION_API_V1,
+  logout: DEMO_SESSION_API_V1,
   me: `${CORE_API_V1}/me`,
   budget: `${CORE_API_V1}/me/budget`,
   menu: `${CORE_API_V1}/menu`,
@@ -21,7 +23,13 @@ export const CORE_ROUTE_PATHS = {
   orders: `${CORE_API_V1}/orders`,
   order: (id: Id) => `${CORE_API_V1}/orders/${encodeURIComponent(id)}`,
   cancelOrder: (id: Id) => `${CORE_API_V1}/orders/${encodeURIComponent(id)}/cancel`,
+  pickupCredential: (id: Id) => `${CORE_API_V1}/orders/${encodeURIComponent(id)}/pickup-credential`,
   kitchen: `${CORE_API_V1}/kitchen`,
+  transitionDrop: (id: Id) => `${CORE_API_V1}/drops/${encodeURIComponent(id)}/transition`,
+  dispatchTrip: (id: Id) => `${CORE_API_V1}/trips/${encodeURIComponent(id)}/dispatch`,
+  arriveTrip: (id: Id) => `${CORE_API_V1}/trips/${encodeURIComponent(id)}/arrive`,
+  closeUnclaimed: (id: Id) => `${CORE_API_V1}/drops/${encodeURIComponent(id)}/close-unclaimed`,
+  redeemPickup: `${CORE_API_V1}/pickups/redeem`,
   advanceDemoClock: `${CORE_API_V1}/demo/advance`,
 } as const;
 
@@ -47,6 +55,12 @@ export type ErrorCode =
   | "STALE_VERSION"
   | "KEY_REUSED"
   | "PAYMENT_FAILED"
+  | "INVALID_TRANSITION"
+  | "TRIP_CAPACITY"
+  | "NOT_READY"
+  | "INVALID_CREDENTIAL"
+  | "CREDENTIAL_EXPIRED"
+  | "CREDENTIAL_USED"
   | "UNAVAILABLE";
 
 export type ApiFailure = {
@@ -178,6 +192,76 @@ export interface AdvanceDemoClockRequest {
   expectedVersion: number;
 }
 
+/** Kitchen writes only LOCKED -> PREPARING -> READY. */
+export type RestaurantDropAction = "START_PREPARING" | "MARK_READY";
+
+export interface RestaurantDropTransitionRequest {
+  action: RestaurantDropAction;
+  expectedVersion: number;
+}
+
+export interface RestaurantDropTransitionResult {
+  drop: Drop;
+  updatedOrderCount: number;
+}
+
+/** Existing trip and order states carry dispatch, arrival and collection. */
+export interface DeliveryTrip {
+  id: Id;
+  dropId: Id;
+  tripNumber: number;
+  capacity: number;
+  assignedCount: number;
+  status: "PLANNED" | "LOADED" | "DEPARTED" | "ARRIVED" | "CLOSED";
+  estimatedCostPaise: Paise | null;
+  actualCostPaise: Paise | null;
+  departedAt: Instant | null;
+  arrivedAt: Instant | null;
+}
+
+export interface TripMutationRequest {
+  expectedDropVersion: number;
+}
+
+export interface ArriveTripRequest extends TripMutationRequest {
+  /** Actual simulated trip cost in paise, or null when not yet recorded/unknown. */
+  actualCostPaise: Paise | null;
+}
+
+export interface TripMutationResult {
+  drop: Drop;
+  trip: DeliveryTrip;
+  updatedOrderCount: number;
+  pickupEligibleCount: number;
+}
+
+export interface PickupCredential {
+  orderId: Id;
+  tripId: Id;
+  credential: string;
+  expiresAt: Instant;
+}
+
+export interface RedeemPickupRequest {
+  credential: string;
+}
+
+export interface PickupRedemption {
+  order: Order;
+  drop: Drop;
+  tripId: Id;
+  redeemedAt: Instant;
+}
+
+export interface CloseUnclaimedRequest {
+  expectedVersion: number;
+}
+
+export interface CloseUnclaimedResult {
+  drop: Drop;
+  unclaimedOrderIds: Id[];
+}
+
 export type PaymentState =
   | "INITIATED"
   | "AUTHORISED"
@@ -222,17 +306,18 @@ export interface Joined {
 export interface KitchenRecord {
   drop: Drop;
   quantities: { itemId: Id; count: number; settlementPaise: Paise }[];
+  confirmedCount: number;
+  preparingCount: number;
+  readyCount: number;
+  inTransitCount: number;
+  pickupEligibleCount: number;
   estimatedSettlementPaise: Paise;
   collectedCount: number;
+  trips: DeliveryTrip[];
 }
 
 export interface StaffDrop extends Drop {
-  trips: {
-    tripId: Id;
-    capacity: number;
-    status: "PLANNED" | "LOADED" | "DEPARTED" | "ARRIVED" | "CLOSED";
-    assignedCount: number;
-  }[];
+  trips: DeliveryTrip[];
 }
 
 export interface FinancialFacts {
@@ -252,6 +337,10 @@ export interface FinancialFacts {
   supportPaise: Paise | null;
   trips: { tripId: Id; estimatedPaise: Paise | null; actualPaise: Paise | null }[];
   completeCosts: boolean;
+  /** True when required costs are incomplete or captured orders lack recorded cost fields. */
+  provisional: boolean;
+  /** Reconciled contribution when completeCosts is true and all components are known; otherwise null. */
+  contributionPaise: Paise | null;
 }
 
 export interface CoreActivityPage {

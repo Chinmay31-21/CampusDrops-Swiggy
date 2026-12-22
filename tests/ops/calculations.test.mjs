@@ -14,13 +14,13 @@ import {
 
 const scenariosJson = JSON.parse(
   readFileSync(
-    new URL("../../TriMomo-M3/examples/scenarios.json", import.meta.url),
+    new URL("./fixtures/scenarios.json", import.meta.url),
     "utf8",
   ),
 );
 
 describe("M3.1 economics & invariants against scenarios.json", () => {
-  it("reconciles every scenario case in TriMomo-M3/examples/scenarios.json", () => {
+  it("reconciles every scenario case in tests/ops/fixtures/scenarios.json", () => {
     for (const s of scenariosJson.cases) {
       const result = computeBatchEconomics(
         scenariosJson.items,

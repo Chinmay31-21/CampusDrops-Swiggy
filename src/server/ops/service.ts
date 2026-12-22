@@ -123,12 +123,14 @@ export class CampusDropsOps {
 
   async createProposal(
     actor: AuthorizedSession,
-    input: CreateProposalInput,
+    rawInput: CreateProposalInput | Record<string, unknown>,
     requestKey: string,
   ): Promise<OpsProposal> {
     if (actor.role !== "RESTAURANT" || !actor.branchId) {
       throw new CoreError("ACCESS_DENIED", "RESTAURANT role is required to submit proposals.");
     }
+
+    const input = await this.normalizeCreateProposalInput(actor, rawInput);
     const validation = validateProposalTerms(input);
     if (!validation.ok) {
       throw new CoreError("INVALID_REQUEST", validation.message ?? "Invalid proposal terms.");
@@ -1020,6 +1022,75 @@ export class CampusDropsOps {
     };
   }
 
+  private async normalizeCreateProposalInput(
+    actor: AuthorizedSession,
+    raw: CreateProposalInput | Record<string, unknown>,
+  ): Promise<CreateProposalInput> {
+    const body = raw as Record<string, unknown>;
+    if (Array.isArray(body.items)) {
+      return raw as CreateProposalInput;
+    }
+
+    // Compatibility adapter for M2's /restaurant OpsPanel.tsx flat single-item payload:
+    // { mealId, portion, customerPaise, settlementPaise, minimum, capacity, notes? }
+    const campusId =
+      typeof body.campusId === "string" && body.campusId.trim()
+        ? body.campusId.trim()
+        : actor.campusIds[0];
+    if (!campusId) {
+      throw new CoreError("INVALID_REQUEST", "No active campus scope found for this restaurant.");
+    }
+
+    const defaults = await this.core.database.read(async (tx) => {
+      const point = tx.get<{ id: string }>(
+        "SELECT id FROM pickup_points WHERE campus_id = ? AND is_active = 1 ORDER BY id LIMIT 1",
+        campusId,
+      );
+      const clock = tx.get<{ service_clock_ms: number }>(
+        "SELECT service_clock_ms FROM demo_state WHERE id = 1",
+      );
+      return { pointId: point?.id ?? null, clockMs: clock?.service_clock_ms ?? Date.now() };
+    });
+
+    const pointId =
+      typeof body.pointId === "string" && body.pointId.trim()
+        ? body.pointId.trim()
+        : defaults.pointId;
+    if (!pointId) {
+      throw new CoreError("INVALID_TERMS", "No active pickup point found for this campus.");
+    }
+
+    // Default to next service day in IST (19:30 cutoff, 20:00–20:15 pickup)
+    const istDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(defaults.clockMs + 24 * 60 * 60 * 1000));
+
+    return {
+      campusId,
+      pointId,
+      minimum: Number(body.minimum),
+      capacity: Number(body.capacity),
+      estimatedTripCostPaise:
+        typeof body.estimatedTripCostPaise === "number" ? body.estimatedTripCostPaise : null,
+      cutoffAt: typeof body.cutoffAt === "string" ? body.cutoffAt : `${istDate}T19:30:00+05:30`,
+      pickupStartAt:
+        typeof body.pickupStartAt === "string" ? body.pickupStartAt : `${istDate}T20:00:00+05:30`,
+      pickupEndAt:
+        typeof body.pickupEndAt === "string" ? body.pickupEndAt : `${istDate}T20:15:00+05:30`,
+      items: [
+        {
+          mealId: String(body.mealId ?? ""),
+          portion: String(body.portion ?? ""),
+          customerPaise: Number(body.customerPaise),
+          settlementPaise: Number(body.settlementPaise),
+        },
+      ],
+    };
+  }
+
   private assertProposalScope(actor: AuthorizedSession, row: Row): void {
     if (actor.role === "ADMIN") {
       if (!actor.campusIds.includes(String(row.campus_id))) {
@@ -1166,7 +1237,7 @@ export class CampusDropsOps {
 }
 
 export function getOpsService(): CampusDropsOps {
-  const globalStore = globalThis as typeof globalThis & { __campusDropsOps?: CampusDropsOps };
-  globalStore.__campusDropsOps ??= new CampusDropsOps();
-  return globalStore.__campusDropsOps;
+  // Always construct a fresh stateless instance in the caller's module chunk
+  // so SSR and Route Handlers never share cross-chunk CoreError closures.
+  return new CampusDropsOps();
 }

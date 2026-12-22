@@ -112,11 +112,19 @@ try {
   const student10Cookie = await createSession("STUDENT_10");
   const kitchenCookie = await createSession("RESTAURANT_01");
 
-  // 3. RBAC checks on /api/v1/ops/dashboard
+  // 2b. Regression: render SSR /admin FIRST to warm the SSR module chunk, then verify
+  // /api/v1/ops/* returns proper 401/403 (never 503 due to cross-chunk CoreError mismatch).
+  const warmAdminNoCookie = await fetch(`${BASE_URL}/admin`);
+  assert.equal(warmAdminNoCookie.status, 200);
+  const warmAdminOk = await fetch(`${BASE_URL}/admin`, { headers: { cookie: adminCookie } });
+  assert.equal(warmAdminOk.status, 200);
+
+  // 3. RBAC checks on /api/v1/ops/dashboard and /api/v1/ops/proposals
   assert.equal((await jsonReq("/api/v1/ops/dashboard")).status, 401);
   assert.equal((await jsonReq("/api/v1/ops/dashboard", { cookie: student1Cookie })).status, 403);
   assert.equal((await jsonReq("/api/v1/ops/dashboard", { cookie: kitchenCookie })).status, 403);
-  console.log("PASS 3: RBAC denies unauthenticated (401), student (403), kitchen (403)");
+  assert.equal((await jsonReq("/api/v1/ops/proposals", { cookie: student1Cookie })).status, 403);
+  console.log("PASS 3: RBAC after SSR /admin denies unauthenticated (401), student (403), kitchen (403) — no 503");
 
   // 4. Initial DROP_001 state (9/10, ₹981 held, ₹0 captured)
   const initialDash = await jsonReq("/api/v1/ops/dashboard", { cookie: adminCookie });
@@ -218,7 +226,30 @@ try {
   assert.equal(approveRes.json.data.status, "APPROVED");
   const publishedDropId = approveRes.json.data.publishedDropId;
   assert.ok(publishedDropId && publishedDropId !== DROP_001, "Expected new published drop distinct from DROP_001");
-  console.log("PASS 6: Proposal submit -> changes requested -> resubmit -> approve published once:", publishedDropId);
+
+  // Verify approved drop appears in the shared core catalogue
+  const coreDrops = await jsonReq("/api/v1/core/drops", { cookie: student1Cookie });
+  assert.equal(coreDrops.status, 200);
+  assert.ok(coreDrops.json.data.some((d) => d.id === publishedDropId), "Published drop must appear in GET /api/v1/core/drops");
+
+  // Regression: M2 OpsPanel.tsx flat single-item proposal payload compatibility
+  const flatPropRes = await jsonReq("/api/v1/ops/proposals", {
+    method: "POST",
+    cookie: kitchenCookie,
+    key: "m3-e2e-prop-opspanel-flat",
+    body: {
+      mealId: MEAL_001,
+      portion: "1 regular bowl",
+      customerPaise: 10900,
+      settlementPaise: 7800,
+      minimum: 10,
+      capacity: 15,
+      notes: "Submitted from OpsPanel shorthand shape",
+    },
+  });
+  assert.equal(flatPropRes.status, 201, "OpsPanel flat proposal payload must succeed");
+  assert.equal(flatPropRes.json.data.estimatedTripCostPaise, null);
+  console.log("PASS 6: Proposal lifecycle + core catalogue visibility + OpsPanel flat payload verified:", publishedDropId);
 
   // 7. Support tickets: student & kitchen isolated threads + ack/reply/resolve
   const sTicketRes = await jsonReq("/api/v1/ops/tickets", {

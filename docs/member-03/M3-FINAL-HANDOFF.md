@@ -15,9 +15,21 @@
   - LF-normalized SHA-256: `c0a568331d45e767d1574194807e85bb62755173b8013407c1514044e3abf385` (exact match with M2)
   - Raw Windows CRLF SHA-256: `8cbc1216d09034d6f254614328e847219309f293cf7842a2d4c7ecf88b06af97`
 - `src/server/core/migrations/002_ops.sql` (M3-owned, `STRICT` tables, `ON DELETE RESTRICT`, references `001_core.sql`):
+  - Committed SHA-256: `33b73be9682b78b4403dfeaa3d81cc79086b2426236ab79d156981dd8cc5f308`
   - Tables: `ops_proposals`, `ops_proposal_items`, `ops_decisions`, `ops_tickets`, `ops_messages`, `ops_events`
   - Proposal revision integrity: `ops_proposal_items` PK `(proposal_id, revision, meal_id)`; `ops_decisions` `UNIQUE (proposal_id, revision)`; `ops_proposals.published_drop_id UNIQUE REFERENCES drops(id)`.
   - Ticket types include `SUPPORT` to match M2's `/restaurant` `OpsPanel.tsx` (`DELAY | SUPPORT`).
+
+## Proposal API Contract (Authoritative + `OpsPanel.tsx` Compatibility)
+- **Canonical `POST /api/v1/ops/proposals` body:**
+  `{ campusId, pointId, minimum, capacity, estimatedTripCostPaise?, cutoffAt, pickupStartAt, pickupEndAt, items: [{ mealId, portion, customerPaise, settlementPaise }] }`
+- **M2 `OpsPanel.tsx` flat single-item shorthand (also accepted):**
+  `{ mealId, portion, customerPaise, settlementPaise, minimum, capacity, notes? }` — derives `campusId` from `actor.campusIds[0]`, active `pointId` from `pickup_points`, and next-day IST window (`19:30` cutoff, `20:00–20:15` pickup) from `demo_state.service_clock_ms`. Keeps `estimatedTripCostPaise: null`.
+- **Response (`201 Created`):** `{ requestId, serverTime, data: OpsProposal }` with `status: "SUBMITTED"`, `revision: 1`, `version: 1`, `estimatedTripCostPaise: number | null`.
+
+## Cross-Chunk `CoreError` Fix (HTTP 503 → Proper 401/403/409)
+- **Root cause:** Turbopack bundles SSR (`/admin`) and Route Handlers (`/api/v1/ops/*`) into separate chunks, creating distinct `CoreError` class references. Previously `getOpsService()` cached a singleton on `globalThis.__campusDropsOps` in whichever chunk ran first; when `/admin` rendered first, route handlers received an SSR-chunk `CoreError` that failed `instanceof CoreError` inside `asCoreError()` and degraded to `503 UNAVAILABLE`.
+- **Fix:** `getOpsService()` now returns a fresh stateless `new CampusDropsOps()` per call, and `/api/v1/ops/*` uses `handleOpsApi()` (`src/server/ops/http.ts`) which safely preserves genuine `CoreError` status/codes across chunk boundaries while keeping unexpected errors as `503 UNAVAILABLE`.
 
 ## Implemented & Integrated Features
 - **Live Admin Dashboard (`/admin`):** Server-side `ADMIN` session verification via `getCoreService().sessions.requireSession`, shared SQLite reads via `getOpsService().getDashboardData`, explicit `Refresh`, error banners with zero silent fixture fallback.

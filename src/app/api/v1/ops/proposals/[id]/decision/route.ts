@@ -1,11 +1,11 @@
 import {
-  handleApi,
   readJson,
   requireIdempotencyKey,
   requirePathId,
   requireSameOrigin,
 } from "@/server/core/http";
 import { getCoreService } from "@/server/core/service";
+import { handleOpsApi } from "@/server/ops/http";
 import { getOpsService } from "@/server/ops/service";
 import type { ProposalDecisionInput } from "@/server/ops/types";
 
@@ -13,7 +13,7 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  return handleApi(request, async () => {
+  return handleOpsApi(request, async () => {
     requireSameOrigin(request);
     const actor = await getCoreService().sessions.requireSession(request);
     const key = requireIdempotencyKey(request);

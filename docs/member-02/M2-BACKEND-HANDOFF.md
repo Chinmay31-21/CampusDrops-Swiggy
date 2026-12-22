@@ -2,14 +2,27 @@
 
 ## Verified baseline and implementation
 
-- Repository: private `CampusDrops-Swiggy`.
+- Repository: private `CampusDrops-Swiggy` (`isPrivate: true`, `visibility: PRIVATE` verified via `gh repo view`).
 - Branch: `feature/restaurant-core`.
-- Common merged `develop` baseline: `a9d4d8cb8e580565f154b5a08b078332a95e602351d5f3f2a90da733a273ec4e`.
-- M2 operations implementation commit: `68b230f8ba1cff047467058e1c57ed3cedcbb21fe70c07c614fa31769a876d99`.
+- Common merged `develop` baseline: `a9d4d8cb8e580565f154b5a08b078332a95e602351d5f3f2a90da733a273ec4e` (PR #2 merge).
+- Prior operational HEAD before final delivery commits: `5c179af4e42ec0f00b76afc99d771a71a916089f678caefed030a324a7da8e8a` (`Document handoff`).
 - Canonical contract: [`src/contracts/v1.ts`](../../src/contracts/v1.ts). This is the wire source of truth; adapters should import it rather than define parallel status or response types.
-- Migration `001_core.sql` SHA-256: `c0a568331d45e767d1574194807e85bb62755173b8013407c1514044e3abf385`.
-- Runtime: Node 24.22.0 and built-in `node:sqlite`. There are no added npm dependencies or package-lock changes.
+- Migration `001_core.sql` SHA-256: `c0a568331d45e767d1574194807e85bb62755173b8013407c1514044e3abf385` (immutable; unchanged).
+- Runtime: Node `v24.22.0` and built-in `node:sqlite`. No added npm dependencies or `package-lock.json` changes.
 - Fulfilment, trips and payments are local simulations. Nothing sends a real order, payment or dispatch.
+
+### Agreed compatibility corrections (final delivery)
+
+1. **Proposal trip estimates stay proposal-only:** `publishApprovedDrop` takes no trip cost override; `assignPlannedTrip` stores `estimated_cost_paise = 12000` only for the `DROP_001` baseline and `NULL` for all other drops.
+2. **Nullable `actualCostPaise` on arrival:** `ArriveTripRequest.actualCostPaise` is now `Paise | null`. `parseTripArrival` normalizes omitted/`null` to `null` and `arriveTrip` persists SQL `NULL` without inventing trip costs.
+3. **Unknown financials stay `NULL` & contribution is provisional when incomplete:** `FinancialFacts` exposes `provisional: boolean` and `contributionPaise: Paise | null`. Whenever `completeCosts` is `false` or any required cost field (`settlementPaise`, `taxPaise`, `supportPaise`, trip `actualPaise`) is `NULL`, `provisional` is `true` and `contributionPaise` is `null`.
+4. **Fixed synthetic amounts preserved:** `taxPaise = 500`, `supportPaise = 400` per order (`DEFAULT_TAX_PAISE` / `DEFAULT_SUPPORT_PAISE`).
+5. **One published drop per proposal:** `drops.source_proposal_id TEXT UNIQUE` enforces idempotent 1:1 proposal publication.
+6. **Transaction-aware publication preserved:** `publishApprovedDrop(tx, proposalId, revision, terms)` executes inside M3's `core.database.transaction` callback.
+7. **Immutable migration `001_core.sql`:** SHA-256 verified unchanged at `c0a568331d45e767d1574194807e85bb62755173b8013407c1514044e3abf385`. No new migration was required because `delivery_trips.actual_cost_paise` is already nullable.
+8. **Unsupported ETA operations (explicit):** `drops.revised_eta_ms` and `Drop.revisedEta` exist as nullable fields, but M2 implements **no ETA revision endpoint**. Delay reporting uses M3's `POST /api/v1/ops/tickets` once M3 is integrated.
+9. **Local demo clock guard:** `POST /api/v1/core/demo/advance` now enforces `isLocalDemoRequest(request)` (`ENABLE_DEMO_SESSIONS=1`, loopback host, same-origin), returning `404 NOT_FOUND` otherwise.
+10. **Correctness fixes:** `redeemPickup` persists `orders.collected_at_ms`; `joinDrop` emits both `CONFIRMED` and `LOCKED` `drop_events` when `minimum === capacity`; joins on already-`CONFIRMED` drops pass `newlyCreated = true` so order `version` stays `1`; `DROP` quote expiry is clamped to `drop.cutoff_at_ms`.
 
 The canonical contract defines `Role`, `Session`, `DropState`, `OrderState`, `PaymentState`, `Drop`, `DropItem`, `MenuMeal`, `Quote`, `JoinRequest`, `Joined`, `Order`, `KitchenRecord`, `DeliveryTrip`, `FinancialFacts`, `CoreActivityPage`, API envelopes, errors, aliases and route constants. Important lifecycle mapping:
 
@@ -39,18 +52,20 @@ Migration 001 creates these tables:
 
 Schema checks and unique indexes protect scope and state references, one active trip assignment per order, one active pickup claim per order and one successful pickup redemption per order. Pickup claims store a SHA-256 token hash. Session rows store a SHA-256 cookie-token hash.
 
-From the repository root, use a stable local database path and a stable pickup signing secret across server restarts:
+From the repository root, install locked dependencies (`npm ci` only when `node_modules` is missing and no dev server is running), then use a stable local database path and (only when testing pickup credentials) a stable pickup signing secret across server restarts:
 
 ```sh
+npm ci
 export CAMPUS_DROPS_DB_PATH="$HOME/.local/share/campus-drops-swiggy/core.sqlite"
 export ENABLE_DEMO_SESSIONS=1
+# Required only for pickup-credential issuance/redemption (>= 32 bytes; keep private, never commit):
 export CAMPUS_DROPS_PICKUP_SECRET="$(openssl rand -hex 32)"
 node scripts/core-db.mjs init
 node scripts/core-db.mjs status
 npm run dev
 ```
 
-`CAMPUS_DROPS_PICKUP_SECRET` must contain at least 32 bytes. Generate it once for the local environment, keep its value private and keep it unchanged across restarts; do not paste it into a handoff or log. The pickup endpoint returns `503 UNAVAILABLE` if it is absent or too short. Demo session creation requires `ENABLE_DEMO_SESSIONS=1`, a loopback hostname, and a same-origin request.
+`CAMPUS_DROPS_PICKUP_SECRET` must contain at least 32 bytes. Generate it once for the local environment, keep its value private and keep it unchanged across restarts; do not paste it into a handoff or log. The pickup endpoint returns `503 UNAVAILABLE` if it is absent or too short. Demo session creation (`POST /api/v1/core/demo/session`) and demo clock advance (`POST /api/v1/core/demo/advance`) require `ENABLE_DEMO_SESSIONS=1`, a loopback hostname, and a same-origin request.
 
 `init` and application startup run the same sorted, checksummed migrations and insert-only seed. Seed startup never resets existing orders or rewinds `demo_state`. There is no reset command. The HTTP acceptance harness creates a distinct temporary database and does not use this configured development file.
 
@@ -174,9 +189,9 @@ Idempotency-Key: admin-dispatch-001
 {"expectedDropVersion":12}
 ```
 
-Dispatch returns `{ drop, trip, updatedOrderCount, pickupEligibleCount }`; the trip becomes `DEPARTED` and drop becomes `HANDED_OVER`. Arrival uses `/trips/:id/arrive` with `{ "expectedDropVersion": 13, "actualCostPaise": 13000 }`; arrival stores a simulated cost and timestamp, sets the trip to `ARRIVED`, and moves its orders to `READY`. Actual cost is recorded once in `delivery_trips.actual_cost_paise` and is included in `FinancialFacts`.
+Dispatch returns `{ drop, trip, updatedOrderCount, pickupEligibleCount }`; the trip becomes `DEPARTED` and drop becomes `HANDED_OVER`. Arrival uses `/trips/:id/arrive` with `{ "expectedDropVersion": 13, "actualCostPaise": 13000 }` or `{ "expectedDropVersion": 13, "actualCostPaise": null }` when the actual trip cost is unknown; arrival stores `actual_cost_paise` (or SQL `NULL`) and timestamp, sets the trip to `ARRIVED`, and moves its orders to `READY`. When `actualCostPaise` is `NULL`, `FinancialFacts` reports `completeCosts: false`, `provisional: true`, and `contributionPaise: null`.
 
-`POST /orders/:id/pickup-credential` has no JSON body and requires `Idempotency-Key`. It returns `{ orderId, tripId, credential, expiresAt }`. The raw credential is not written to the idempotency table: the record contains a claim ID and expiry; a persistent HMAC signing secret reproduces the same value on retry. It is stored in `pickup_claims` only as a hash.
+`POST /orders/:id/pickup-credential` has no JSON body and requires `Idempotency-Key`. It returns `{ orderId, tripId, credential, expiresAt }`. The credential format is `<claimUUID>.<base64url-HMAC-SHA256(claimUUID, CAMPUS_DROPS_PICKUP_SECRET)>`. The raw credential is not written to the idempotency table: the record contains a claim ID and expiry; the persistent HMAC signing secret reproduces the same value on retry. It is stored in `pickup_claims` only as a SHA-256 hash. Early, invalid (`404`), expired (`410`), and already-redeemed (`409 CREDENTIAL_USED`) credentials are rejected exclusively by the backend.
 
 `POST /pickups/redeem` accepts `{ "credential":"<opaque credential>" }` and an `Idempotency-Key`. Success returns `{ order, drop, tripId, redeemedAt }`. Claim consumption, `Order.status = "COLLECTED"`, order event and drop version/event update share one transaction. `POST /drops/:id/close-unclaimed` accepts `{ "expectedVersion": 14 }`, requires the pickup window to have ended and all trips to be arrived/closed, then records remaining meals as `UNCLAIMED` and the drop as `CLOSED_WITH_UNCLAIMED`.
 
@@ -210,43 +225,73 @@ The shared `demo_state` seed is `2026-12-21T18:45:00+05:30` (version 1). Seed cu
 
 M3 may use these helpers from `getCoreService()` and must keep proposal writes and publication in the same `core.database.transaction` callback. `publishApprovedDrop` checks active restaurant/campus partnership, active campus point, active branch meals and integer-paise terms. `source_proposal_id` is unique; same proposal/revision replays its drop and a different revision is stale.
 
-For the dashboard, call `core.database.read(tx => core.readFinancialFacts(tx, actor, dropId))` and `core.database.read(tx => core.readActivity(tx, actor, campusId, cursor))`. `FinancialFacts` contains source `SIMULATED`, active/final/captured/collected counts, held/released/gross/refund, settlement/tax/support, per-trip estimated/actual costs and `completeCosts`. `readActivity` returns campus-scoped drop event IDs/types/times with an opaque cursor. `listDrops`, `getStaffDrop` and `listKitchen` provide the corresponding public drop, staff trip and restaurant read models. Meal Rescue attribution already exists through `orders.rescue_offer_id`, `rescue_offers` and join response `rescueOfferId`.
+For the dashboard, call `core.database.read(tx => core.readFinancialFacts(tx, actor, dropId))` and `core.database.read(tx => core.readActivity(tx, actor, campusId, cursor))`. `FinancialFacts` contains source `SIMULATED`, active/final/captured/collected counts, held/released/gross/refund, settlement/tax/support, per-trip estimated/actual costs, `completeCosts`, `provisional`, and `contributionPaise` (`null` whenever costs are incomplete). `readActivity` returns campus-scoped drop event IDs/types/times with an opaque cursor. `listDrops`, `getStaffDrop` and `listKitchen` provide the corresponding public drop, staff trip and restaurant read models. Meal Rescue attribution already exists through `orders.rescue_offer_id`, `rescue_offers` and join response `rescueOfferId`.
 
-The core routes above are the shared operations surface. M3 should not add duplicate kitchen, trip, pickup or dispatch operations routes. Its remaining integration work is migration `002`, its admin dashboard/read model and its UI. M1 still needs to synchronize and consume the contract in its student launcher/order UI; no M1-owned files were changed in this checkpoint. No direct M1/M3 messaging channel was available here, so this file is the copy-ready contract handoff.
+The core routes above are the shared operations surface. M3 should not add duplicate kitchen, trip, pickup or dispatch operations routes. Its remaining integration work is migration `002`, its admin dashboard/read model and its UI (`/api/v1/ops/proposals`, `/api/v1/ops/tickets`). `/restaurant` includes `OpsPanel` that posts directly to those M3 endpoints and truthfully surfaces HTTP `404`/`501` until M3 is merged.
+
+### Exact M1 integration steps
+
+1. Sync `develop` after PR merge and confirm `001_core.sql` checksum `c0a568331d45e767d1574194807e85bb62755173b8013407c1514044e3abf385`.
+2. Update M1-owned `package.json` `"test"` script to `"node --test tests/*.test.mjs tests/core/*.test.mjs"` (left unstaged in M2 PR to respect ownership).
+3. Add a local demo launcher calling `POST /api/v1/core/demo/session` (`credentials: "same-origin"`, `actorAlias: "STUDENT_01".."STUDENT_10"`) and `DELETE /api/v1/core/demo/session` for logout.
+4. Replace static `fixtures/discovery.ts` on `/` with live `GET /api/v1/core/{me,menu,drops}`, adapting `Drop.items` via `DropPreviewAdapterInput` in `src/contracts/v1.ts` (note `DROP_001` is one multi-item drop, min/cap `10`).
+5. Wire budget updates (`PATCH /api/v1/core/me/budget`), regular & drop/rescue quotes (`POST /api/v1/core/quotes`), explicit consent join (`POST /api/v1/core/drops/:id/join` with `Idempotency-Key`), orders (`/orders`, `/orders/:id`), cancellation, and pickup credential display (`POST /api/v1/core/orders/:id/pickup-credential`).
+6. Verify student join `9/10` → `10/10 LOCKED` updates `/restaurant` immediately on refresh and persists across server restart.
+
+### Exact M3 integration steps
+
+1. Branch from `develop` after PR merge and add migration `002_*.sql` under `src/server/core/migrations/` referencing `drops(id)`, `restaurants(id)`, and `profiles(id)` — never modify `001_core.sql` or open a second SQLite file.
+2. Implement `POST /api/v1/ops/proposals` and `POST /api/v1/ops/tickets` (consumed by `/restaurant`'s `OpsPanel`) plus approval endpoints calling `core.publishApprovedDrop(tx, proposalId, revision, terms)` inside `core.database.transaction`.
+3. Reuse M2's `/trips/:id/dispatch`, `/trips/:id/arrive` (supporting nullable `actualCostPaise`), `/pickups/redeem`, `/drops/:id/close-unclaimed`, and `/demo/advance` (loopback demo mode only).
+4. Render admin financial tiles from `core.readFinancialFacts`, showing **provisional** status whenever `facts.provisional === true` and never displaying `null` costs as `₹0`.
+
+### Known limitations
+
+- No ETA revision endpoint exists (`Drop.revisedEta` is nullable placeholder only; use M3 tickets for delay reports).
+- No multi-trip creation/splitting endpoint or `POST /demo/reset` endpoint exists.
+- No pickup-token rotation endpoint or explicit rescue-decline endpoint exists.
+- No live push/Realtime channel yet (`/restaurant` uses explicit Refresh; polling/Realtime planned post-sprint).
+- SQLite `node:sqlite` is a local single-host fallback; PostgreSQL/Supabase migration, RLS, real Auth, rate limiting, and Section 08 latency benchmarks are deferred.
 
 ## HTTP and database verification evidence
 
-Final checks on the operations commit:
+Final delivery verification checks:
 
 | Command | Result |
 |---|---|
-| `npm run lint` | Passed |
-| `npm run typecheck` | Passed |
-| `npm test` | Passed, 3/3 |
-| `npm run build` | Passed; operational routes compiled |
-| `node tests/core/http-acceptance.mjs` | Passed against a new temporary SQLite DB and two production Next servers |
+| `npm test` *(with `tests/core/*.test.mjs`)* | Passed, **10/10** (`foundation` 3/3, `seed` 2/2, `workflow-integration` 5/5 including nullable `actualCostPaise` + provisional contribution + `failCapture` rollback + `min < cap` 3rd join) |
+| `npm run lint` | Passed (exit `0`) |
+| `npx tsc --noEmit` | Passed (exit `0`) |
+| Isolated APFS temp-copy `next build` | Passed (exit `0`, compiled in `2.2s`, TypeScript `2.4s`, `15/15` static pages, all 20 API routes + `/` + `/restaurant`) |
+| `node tests/core/http-acceptance.mjs` *(isolated temp copy & temp DB)* | Passed (exit `0`, including `actualCostPaise: null` arrival) |
+| `shasum -a 256 src/server/core/migrations/001_core.sql` | `c0a568331d45e767d1574194807e85bb62755173b8013407c1514044e3abf385` (exact match) |
 
 The HTTP harness demonstrated:
 
 - Initial `DROP_001`: `OPEN`, 9/10, `98100` paise held, `0` captured.
-- Tenth join: HTTP 200; duplicate same-key join: HTTP 200 and same persistent `ORDER_10`; final database `LOCKED`, 10/10, `109000` paise captured, 10 capture events, and `0` held.
+- Tenth join: HTTP 200; duplicate same-key join: HTTP 200 and same persistent `ORDER_10`; final database `LOCKED`, 10/10, `109000` paise captured, 10 capture events, and `0` held; `drop_events` contains both `CONFIRMED|10` and `LOCKED|10`.
 - Two-server final-seat reservation contention: one HTTP 200 and one HTTP 409; no extra reservation/capture.
 - Restaurant `START_PREPARING` and `MARK_READY`: HTTP 200; invalid repeated state transition: 409 `INVALID_TRANSITION`.
 - Restaurant dispatch attempt: 403. Trip over-capacity dispatch: 409 `TRIP_CAPACITY`; after capacity correction, dispatch and arrival: HTTP 200.
-- Concurrent redemption across two production servers: one HTTP 200 and one HTTP 409 `CREDENTIAL_USED`.
+- Arrival with `actualCostPaise: null` on `test-ops-expiry-trip`: HTTP 200, SQLite stores `NULL`.
+- Concurrent redemption across two production servers: one HTTP 200 and one HTTP 409 `CREDENTIAL_USED`; `orders.collected_at_ms` persisted (`1797863400000`).
 - Invalid pickup token: HTTP 404; student scan attempt: HTTP 403; expired token: HTTP 410; wrong-campus admin operation: HTTP 404.
 - Fulfilment order/drop and issued credential behavior persisted through server restarts; completed orders remain `COLLECTED` and expired unclaimed orders remain `UNCLAIMED`.
 - Operations reconciliation: 3 captured meals = `32700` paise; settlement `23400`; trip forecast `12000`, recorded trip cost `13000`; collected count 3.
 
 Latest temporary harness database (outside the repository):
-`/var/folders/p1/7jb2qqps0g39f31ygzx7lhzh0000gn/T/campus-drops-m2-eG418z/core.sqlite`.
+`/var/folders/p1/7jb2qqps0g39f31ygzx7lhzh0000gn/T/campus-drops-m2-ijMnoL/core.sqlite`.
 
 Direct SQLite query after the HTTP harness showed:
 
-| Drop | Status | Final count | Captured count | Captured paise |
-|---|---|---:|---:|---:|
-| `46e26b7f-58e6-5fcf-a1e0-1049a9b5c639` (`DROP_001`) | `LOCKED` | 10 | 10 | 109000 |
-| `test-ops-drop` (test fixture only) | `COMPLETE` | 3 | 3 | 32700 |
-| `test-ops-expiry-drop` (test fixture only) | `CLOSED_WITH_UNCLAIMED` | 1 | 1 | 10900 |
+| Drop / Trip / Order | Status | Evidence |
+|---|---|---|
+| `DROP_001` (`drop_events`) | `LOCKED` (v10) | `CONFIRMED\|10` and `LOCKED\|10` present; 10 captured = `109000` paise |
+| `test-ops-trip` (`delivery_trips`) | `ARRIVED` | `actual_cost_paise = 13000` |
+| `test-ops-expiry-trip` (`delivery_trips`) | `ARRIVED` | `actual_cost_paise = NULL` |
+| `test-ops-drop-order-01` (`orders`) | `COLLECTED` | `collected_at_ms = 1797863400000` |
+| Existing demo DB (`~/.local/share/campus-drops-swiggy/core.sqlite`) | `OPEN` (v9) | Untouched |
 
 The harness database contains only synthetic test records and stays outside Git. For a fresh run, build first, then run the HTTP harness; it makes a new temporary DB rather than resetting the configured development file.
+
+> **Branch HEAD note:** The final delivery commit SHA pushed to `feature/restaurant-core` and its PR URL are reported in the `M2-FINAL-DELIVERY ACK` after committing (a file cannot contain the hash of the commit that creates it).

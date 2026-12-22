@@ -1,0 +1,99 @@
+{
+  "source": "SIMULATED",
+  "serviceClock": "2026-12-21T18:45:00+05:30",
+  "drop": {
+    "id": "DROP_001",
+    "branchId": "BRANCH_01",
+    "restaurant": "Campus Kitchen",
+    "campusId": "CAMPUS_001",
+    "gate": "Hostel Main Gate",
+    "minimum": 10,
+    "capacity": 10,
+    "cutoffAt": "2026-12-21T19:30:00+05:30",
+    "pickupStartAt": "2026-12-21T20:00:00+05:30",
+    "pickupEndAt": "2026-12-21T20:15:00+05:30"
+  },
+  "items": [
+    {
+      "mealId": "MEAL_001",
+      "name": "Paneer Rice Bowl",
+      "dropTotalPaise": 10900,
+      "settlementPaise": 7800,
+      "taxPaise": 500,
+      "supportPaise": 400
+    },
+    {
+      "mealId": "MEAL_002",
+      "name": "Rajma Rice",
+      "dropTotalPaise": 9900,
+      "settlementPaise": 6800,
+      "taxPaise": 500,
+      "supportPaise": 400
+    },
+    {
+      "mealId": "MEAL_003",
+      "name": "Dal Khichdi",
+      "dropTotalPaise": 8900,
+      "settlementPaise": 5800,
+      "taxPaise": 500,
+      "supportPaise": 400
+    }
+  ],
+  "cases": [
+    {
+      "id": "waiting",
+      "state": "OPEN",
+      "active": 9,
+      "heldPaise": 98100,
+      "releasedPaise": 0,
+      "capturedQty": [0, 0, 0],
+      "tripsPaise": [],
+      "grossPaise": 0,
+      "contributionPaise": 0
+    },
+    {
+      "id": "locked",
+      "state": "LOCKED",
+      "active": 10,
+      "heldPaise": 0,
+      "releasedPaise": 0,
+      "capturedQty": [10, 0, 0],
+      "tripsPaise": [12000],
+      "grossPaise": 109000,
+      "contributionPaise": 10000
+    },
+    {
+      "id": "two-trips",
+      "state": "LOCKED",
+      "active": 10,
+      "heldPaise": 0,
+      "releasedPaise": 0,
+      "capturedQty": [10, 0, 0],
+      "tripsPaise": [12000, 12000],
+      "grossPaise": 109000,
+      "contributionPaise": -2000
+    },
+    {
+      "id": "mixed",
+      "state": "LOCKED",
+      "active": 10,
+      "heldPaise": 0,
+      "releasedPaise": 0,
+      "capturedQty": [4, 3, 3],
+      "tripsPaise": [12000],
+      "grossPaise": 100000,
+      "contributionPaise": 10000
+    },
+    {
+      "id": "expired",
+      "state": "EXPIRED",
+      "active": 0,
+      "heldPaise": 0,
+      "releasedPaise": 87200,
+      "capturedQty": [0, 0, 0],
+      "tripsPaise": [],
+      "grossPaise": 0,
+      "contributionPaise": 0
+    }
+  ]
+}

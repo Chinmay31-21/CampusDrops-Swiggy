@@ -245,6 +245,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
         const drop = this.requireVisibleDrop(tx, actor, request.dropId);
         if (serviceNow >= drop.cutoff_at_ms) throw new CoreError("CLOSED", "This drop has reached its cutoff.");
         if (!["OPEN", "CONFIRMED"].includes(drop.status)) throw new CoreError("CLOSED", "This drop is no longer accepting reservations.");
+        const dropQuoteExpiresAtMs = Math.min(expiresAtMs, drop.cutoff_at_ms);
         const item = tx.get<ItemRow>("SELECT * FROM drop_items WHERE drop_id = ? AND id = ?", request.dropId, request.itemId);
         if (!item) throw new CoreError("NOT_FOUND", "Drop item not found.");
         let regularQuoteId: string | null = null;
@@ -288,7 +289,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           item.portion,
           drop.terms_version,
           comparable ? 1 : 0,
-          expiresAtMs,
+          dropQuoteExpiresAtMs,
           serviceNow,
         );
         if (rescueOfferId && regularQuoteId) {
@@ -305,14 +306,13 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
             serviceNow,
           );
         }
-        tx.run("UPDATE price_quotes SET rescue_offer_id = ? WHERE id = ?", rescueOfferId, quoteId);
         return {
           quoteId,
           kind: "DROP",
           mealId: item.meal_id,
           itemId: item.id,
           totalPaise: item.customer_paise,
-          expiresAt: new Date(expiresAtMs).toISOString(),
+          expiresAt: new Date(dropQuoteExpiresAtMs).toISOString(),
           termsVersion: drop.terms_version,
           comparable,
           savingPaise,
@@ -415,7 +415,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           nextStatus = "CONFIRMED";
           confirmedAt = serviceNow;
         } else if (drop.status === "CONFIRMED") {
-          this.captureOrder(tx, orderId, serviceNow);
+          this.captureOrder(tx, orderId, serviceNow, true);
         }
         if (activeCount >= drop.capacity) {
           if (nextStatus === "OPEN") {
@@ -439,7 +439,7 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
           dropId,
           drop.version,
         );
-        if (nextStatus === "CONFIRMED" && drop.status === "OPEN") {
+        if (drop.status === "OPEN" && (nextStatus === "CONFIRMED" || nextStatus === "LOCKED")) {
           this.insertDropEvent(tx, dropId, actor.userId, "CONFIRMED", version, serviceNow);
         }
         if (nextStatus === "LOCKED") {
@@ -738,8 +738,8 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
       return this.withReplay(tx, actor, `trip-arrive:${tripId}`, requestKey, fingerprint, async () => {
         if (drop.version !== request.expectedDropVersion) throw new CoreError("STALE_VERSION", "Refresh this drop before recording arrival.");
         if (trip.status !== "DEPARTED") throw new CoreError("INVALID_TRANSITION", `Trip arrival is not valid from ${trip.status}.`);
-        if (!Number.isSafeInteger(request.actualCostPaise) || request.actualCostPaise < 0 || request.actualCostPaise > 100_000_000) {
-          throw new CoreError("INVALID_REQUEST", "actualCostPaise must be an integer between 0 and 100000000.");
+        if (request.actualCostPaise !== null && (!Number.isSafeInteger(request.actualCostPaise) || request.actualCostPaise < 0 || request.actualCostPaise > 100_000_000)) {
+          throw new CoreError("INVALID_REQUEST", "actualCostPaise must be null or an integer between 0 and 100000000.");
         }
         const assigned = tx.all<{ id: string; status: Order["orderStatus"] }>(
           `SELECT o.id, o.status FROM trip_orders assn JOIN orders o ON o.id = assn.order_id
@@ -913,7 +913,8 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
         );
         if (redeemed.changes !== 1) throw new CoreError("CREDENTIAL_USED", "Pickup credential has already been redeemed.");
         tx.run(
-          "UPDATE orders SET status = 'COLLECTED', version = version + 1, updated_at_ms = ? WHERE id = ? AND status = 'READY'",
+          "UPDATE orders SET status = 'COLLECTED', collected_at_ms = ?, version = version + 1, updated_at_ms = ? WHERE id = ? AND status = 'READY'",
+          serviceNow,
           serviceNow,
           row.order_id,
         );
@@ -1038,23 +1039,37 @@ export class CampusDropsCore implements CorePort<SqliteTransaction> {
       actualPaise: trip.actual_cost_paise === null ? null : Number(trip.actual_cost_paise),
     }));
     const activeCount = this.activeCount(tx, dropId);
+    const capturedCount = Number(totals.captured_count ?? 0);
+    const grossPaise = Number(totals.gross_paise ?? 0);
+    const refundPaise = Number(totals.refund_paise ?? 0);
+    const settlementPaise = capturedCount === 0 ? null : Number(totals.settlement_paise ?? 0);
+    const taxPaise = capturedCount === 0 ? null : Number(totals.tax_paise ?? 0);
+    const supportPaise = capturedCount === 0 ? null : Number(totals.support_paise ?? 0);
+    const completeCosts = trips.length > 0 && trips.every(trip => trip.actualPaise !== null);
+    const hasAllComponents = completeCosts && settlementPaise !== null && taxPaise !== null && supportPaise !== null;
+    const actualTripCostTotal = hasAllComponents ? trips.reduce((sum, trip) => sum + (trip.actualPaise ?? 0), 0) : null;
+    const contributionPaise = hasAllComponents && actualTripCostTotal !== null
+      ? grossPaise - refundPaise - settlementPaise - taxPaise - supportPaise - actualTripCostTotal
+      : null;
     return {
       dropId,
       version: drop.version,
       source: "SIMULATED",
       activeCount,
       finalCount: drop.final_count,
-      capturedCount: Number(totals.captured_count ?? 0),
+      capturedCount,
       collectedCount: Number(totals.collected_count ?? 0),
       heldPaise: Number(totals.held_paise ?? 0),
       releasedPaise: Number(totals.released_paise ?? 0),
-      grossPaise: Number(totals.gross_paise ?? 0),
-      refundPaise: Number(totals.refund_paise ?? 0),
-      settlementPaise: Number(totals.captured_count ?? 0) === 0 ? null : Number(totals.settlement_paise ?? 0),
-      taxPaise: Number(totals.captured_count ?? 0) === 0 ? null : Number(totals.tax_paise ?? 0),
-      supportPaise: Number(totals.captured_count ?? 0) === 0 ? null : Number(totals.support_paise ?? 0),
+      grossPaise,
+      refundPaise,
+      settlementPaise,
+      taxPaise,
+      supportPaise,
       trips,
-      completeCosts: trips.length > 0 && trips.every(trip => trip.actualPaise !== null),
+      completeCosts,
+      provisional: !hasAllComponents,
+      contributionPaise,
     };
   }
 

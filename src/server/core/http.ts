@@ -141,10 +141,17 @@ export function parseTripMutation(body: Record<string, unknown>): TripMutationRe
 }
 
 export function parseTripArrival(body: Record<string, unknown>): ArriveTripRequest {
-  if (!Number.isSafeInteger(body.expectedDropVersion) || !Number.isSafeInteger(body.actualCostPaise)) {
-    throw new CoreError("INVALID_REQUEST", "expectedDropVersion and actualCostPaise must be integers.");
+  if (!Number.isSafeInteger(body.expectedDropVersion)) {
+    throw new CoreError("INVALID_REQUEST", "expectedDropVersion must be an integer.");
   }
-  return { expectedDropVersion: Number(body.expectedDropVersion), actualCostPaise: Number(body.actualCostPaise) };
+  const rawCost = body.actualCostPaise;
+  if (rawCost !== undefined && rawCost !== null && !Number.isSafeInteger(rawCost)) {
+    throw new CoreError("INVALID_REQUEST", "actualCostPaise must be an integer or null.");
+  }
+  return {
+    expectedDropVersion: Number(body.expectedDropVersion),
+    actualCostPaise: rawCost === undefined || rawCost === null ? null : Number(rawCost),
+  };
 }
 
 export function parseRedeemPickup(body: Record<string, unknown>): RedeemPickupRequest {

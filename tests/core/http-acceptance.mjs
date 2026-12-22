@@ -405,10 +405,11 @@ try {
   const expiryArrival = await request(lifecycleServer.base, "/api/v1/core/trips/test-ops-expiry-trip/arrive", {
     method: "POST", cookie: restartedAdmin.cookie,
     headers: { "content-type": "application/json", "idempotency-key": "expiry-arrive" },
-    body: JSON.stringify({ expectedDropVersion: 5, actualCostPaise: 11000 }),
+    body: JSON.stringify({ expectedDropVersion: 5, actualCostPaise: null }),
   });
   assert.equal(expiryDispatch.status, 200);
   assert.equal(expiryArrival.status, 200);
+  assert.equal(expiryArrival.body.data.trip.actualCostPaise, null);
   const expiryCredential = await request(lifecycleServer.base, "/api/v1/core/orders/test-ops-expiry-drop-order-04/pickup-credential", {
     method: "POST", cookie: students[3].cookie, headers: { "idempotency-key": "expiry-credential" },
   });

@@ -224,7 +224,8 @@ export interface TripMutationRequest {
 }
 
 export interface ArriveTripRequest extends TripMutationRequest {
-  actualCostPaise: Paise;
+  /** Actual simulated trip cost in paise, or null when not yet recorded/unknown. */
+  actualCostPaise: Paise | null;
 }
 
 export interface TripMutationResult {
@@ -336,6 +337,10 @@ export interface FinancialFacts {
   supportPaise: Paise | null;
   trips: { tripId: Id; estimatedPaise: Paise | null; actualPaise: Paise | null }[];
   completeCosts: boolean;
+  /** True when required costs are incomplete or captured orders lack recorded cost fields. */
+  provisional: boolean;
+  /** Reconciled contribution when completeCosts is true and all components are known; otherwise null. */
+  contributionPaise: Paise | null;
 }
 
 export interface CoreActivityPage {
